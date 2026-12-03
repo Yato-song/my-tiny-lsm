@@ -1,6 +1,9 @@
 #include "skiplist/skiplist.h"
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <tuple>
@@ -61,8 +64,13 @@ int SkipList::random_level() {
   // ? - 每次有50%的概率增加一层
   // ? - 确保层数分布为：第1层100%，第2层50%，第3层25%，以此类推
   // ? - 层数范围限制在[1, max_level]之间，避免浪费内存
-  // TODO: Lab1.1 任务：插入时随机为这一次操作确定其最高连接的链表层数
-  return 0;
+  // done: Lab1.1 任务：插入时随机为这一次操作确定其最高连接的链表层数
+  auto level = 1;
+  while(level < max_level && dis_01(gen) == 1) {
+    level++;
+  }
+
+  return level;
 }
 
 // 插入或更新键值对
@@ -76,6 +84,60 @@ void SkipList::put(const std::string &key, const std::string &value,
   // ? tranc_id 为事务id, 直接将其传递到 SkipListNode 的构造函数中即可
   // ? 若key存在且tranc_id相同, 仅更新value; 否则插入新节点
   // ? 注意维护 size_bytes
+  
+  auto level = random_level();
+  auto cur = head;
+  std::shared_ptr<SkipListNode> next = nullptr;
+  std::vector<std::shared_ptr<SkipListNode>> pres(max_level, head);
+  for(auto i = current_level - 1; i >= 0; --i) {
+    next = cur->forward_[i];
+    // 找出大于等于新kv的第一个位置
+    while(next && (next->key_ < key || 
+                                (next->key_ == key && next->tranc_id_ > tranc_id))) {
+        cur = next;
+        next = next->forward_[i];
+    }
+    pres[i] = cur;
+  }
+
+  if(next && next->key_ == key && next->tranc_id_ == tranc_id) {
+    // key存在且tranc_id相同, 仅更新value
+    auto size_tmp = next->value_.size();
+    next->value_ = value;
+    size_bytes = size_bytes + value.size() - size_tmp;
+    return;
+  }
+  // 创建新节点
+  auto node_new = std::make_shared<SkipListNode>(key, value, level, tranc_id);
+  for(auto i = 0; i < level; i++) {
+    if(i < current_level) {
+        std::shared_ptr<SkipListNode> ptr_c = pres[i];
+        std::shared_ptr<SkipListNode> ptr_n = pres[i]->forward_[i];
+        if(ptr_n) {
+            // 目标节点后不为hullptr
+            ptr_c->forward_[i] = node_new;
+            node_new->backward_[i] = ptr_c;
+            node_new->forward_[i] = ptr_n;
+            ptr_n->backward_[i] = node_new;
+        } else {
+            ptr_c->forward_[i] = node_new;
+            node_new->backward_[i] = ptr_c;
+            node_new->forward_[i] = nullptr;
+        }
+    } else {
+        // 当前level高于当前跳表最高层
+        head->forward_[i] = node_new;
+        node_new->backward_[i] = head;
+        node_new->forward_[i] = nullptr;
+    }
+  }
+
+  // update current_level
+  if(level > current_level)
+    current_level = level;
+
+  // update size_bytes
+  size_bytes += key.size() + value.size() + sizeof(tranc_id);
 }
 
 // 查找键值对
