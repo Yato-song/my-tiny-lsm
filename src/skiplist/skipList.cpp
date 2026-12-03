@@ -158,6 +158,48 @@ void SkipList::remove(const std::string &key) {
   // TODO: Lab1.1 任务：实现删除键值对
   // ? 从最高层开始查找目标节点并更新各层指针
   // ? 注意同时维护 backward_ 指针和 size_bytes
+  auto cur = head;
+  std::shared_ptr<SkipListNode> next = nullptr;
+  std::size_t node_size = 0;
+  // std::vector<std::shared_ptr<SkipListNode>> n_ptrs(current_level, nullptr);
+  for(auto i = current_level - 1; i >= 0; --i) {
+    next = cur->forward_[i];
+    // 将next停到本层第一个大于等于key的node上，或者停止到链表结尾
+    while(next && next->key_ < key) {
+        cur = next;
+        next = next->forward_[i];
+    }
+
+    if(!next || next->key_ > key)
+      continue;
+
+    // 此时next指向第一个等于key的节点上
+    // 将next停在第一个大于key的node，或者链表结尾
+    while(next && next->key_ == key) {
+        std::shared_ptr<SkipListNode> tmp = next->forward_[i];
+        // 置空智能指针
+        next->forward_[i].reset();
+        next->backward_[i].reset();
+        if(i == 0) {
+            node_size += (next->key_.size() + next->value_.size() + sizeof(next->tranc_id_)); 
+        }
+        next = tmp;
+    }
+    if(!next) {
+        // case1: next == nullptr
+        cur->forward_[i] = nullptr;
+        if(i == current_level - 1 && i > 0 && cur == head) {
+            // 最顶层 并且key是最顶层唯一的key，删除后将没有这一层
+            // i > 0 为了防止删除唯一的最底层
+            current_level--;
+        }
+    } else {
+        cur->forward_[i] = next;
+        next->backward_[i] = cur;
+    }
+  }
+
+  size_bytes -= node_size;
 }
 
 // 刷盘时可以直接遍历最底层链表
