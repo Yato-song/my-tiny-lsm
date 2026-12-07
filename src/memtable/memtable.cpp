@@ -306,18 +306,38 @@ size_t MemTable::get_total_size() {
 
 // TODO: 需要进一步判断这里的 HeapIterator 能否跳过删除元素
 HeapIterator MemTable::begin(uint64_t tranc_id) {
-  // TODO: Lab2.2 MemTable 的迭代器
+  // done: Lab2.2 MemTable 的迭代器
   // ? 加 cur_mtx 和 frozen_mtx 读锁, 遍历所有表收集 SearchItem
   // ? 每个 item 包含 key, value, table_idx, 0, tranc_id
   // ? 过滤 tranc_id 不可见的记录 (tranc_id != 0 && iter.get_tranc_id() > tranc_id)
   // ? 返回 HeapIterator(item_vec, tranc_id)
-  return {};
+  std::shared_lock<std::shared_mutex> lock1(cur_mtx);
+  std::shared_lock<std::shared_mutex> lock2(frozen_mtx);
+
+  std::vector<SearchItem> item_vec;
+  // 遍历current_table
+  for(auto it = current_table->begin(); it != current_table->end(); ++it) {
+    if(tranc_id != 0 && it.get_tranc_id() > tranc_id)
+      continue;
+    item_vec.push_back({it.get_key(), it.get_value(), 0, 0, it.get_tranc_id()});
+  }
+  // 遍历frozen_table
+  auto idx = 1;
+  for(std::shared_ptr<SkipList>& tb : frozen_tables) {
+    for(auto it = tb->begin(); it != tb->end(); ++it) {
+      if(tranc_id != 0 && it.get_tranc_id() > tranc_id)
+        continue;
+      item_vec.push_back({it.get_key(), it.get_value(), idx, 0, it.get_tranc_id()});
+    }
+    idx++;
+  }
+  return HeapIterator(item_vec, tranc_id);
 }
 
 HeapIterator MemTable::end() {
-  // TODO: Lab2.2 MemTable 的迭代器
+  // done: Lab2.2 MemTable 的迭代器
   // ? 加读锁后返回空 HeapIterator
-  return HeapIterator{};
+  return HeapIterator();
 }
 
 HeapIterator MemTable::iters_preffix(const std::string &preffix,

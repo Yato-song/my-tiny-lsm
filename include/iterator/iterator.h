@@ -82,12 +82,14 @@ private:
 
   void update_current() const;
 
+  void step_in();
+
 private:
   std::priority_queue<SearchItem, std::vector<SearchItem>,
                       std::greater<SearchItem>>
       items;
   mutable std::shared_ptr<value_type> current; // 用于存储当前元素
-  uint64_t max_tranc_id_ = 0;
+  uint64_t max_tranc_id_ = 0; // max_tranc_id_ 表示这次遍历能看到的最大事务 ID
   bool skip_delete_;
   bool keep_all_versions_ = false;
 };
