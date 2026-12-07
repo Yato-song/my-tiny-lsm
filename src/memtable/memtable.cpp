@@ -342,10 +342,33 @@ HeapIterator MemTable::end() {
 
 HeapIterator MemTable::iters_preffix(const std::string &preffix,
                                      uint64_t tranc_id) {
-  // TODO: Lab2.3 MemTable 的前缀迭代器
+  // done: Lab2.3 MemTable 的前缀迭代器
   // ? 加读锁, 对所有表调用 begin_preffix/end_preffix 遍历前缀范围
   // ? 过滤事务可见性, 同 key 只保留最新版本
-  return {};
+  std::shared_lock<std::shared_mutex> lock1(cur_mtx);
+  std::shared_lock<std::shared_mutex> lock2(frozen_mtx);
+  std::vector<SearchItem> item_vec;                     
+  // current_table
+  auto it_b = current_table->begin_preffix(preffix);
+  auto it_e = current_table->end_preffix(preffix);
+  for(auto it = it_b; it != it_e; ++it) {
+    if(tranc_id != 0 && it.get_tranc_id() > tranc_id)
+      continue;
+    item_vec.push_back({it.get_key(), it.get_value(), 0, 0, it.get_tranc_id()});
+  }
+  // frozen_table
+  auto idx = 1;
+  for(std::shared_ptr<SkipList>& tb : frozen_tables) {
+    auto it_f_b = tb->begin_preffix(preffix);
+    auto it_f_e = tb->end_preffix(preffix);
+    for(auto it = it_f_b; it != it_f_e; ++it) {
+      if(tranc_id != 0 && it.get_tranc_id() > tranc_id)
+        continue;
+      item_vec.push_back({it.get_key(), it.get_value(), idx, 0, it.get_tranc_id()});
+    }
+    idx++;
+  }
+  return HeapIterator(item_vec, tranc_id);
 }
 
 std::optional<std::pair<HeapIterator, HeapIterator>>
@@ -355,6 +378,36 @@ MemTable::iters_monotony_predicate(
   // ? 加读锁, 对所有表调用 iters_monotony_predicate 获取结果
   // ? 过滤事务可见性, 同 key 只保留最新版本
   // ? 若结果为空返回 nullopt; 否则返回 make_pair(HeapIterator(item_vec, tranc_id, true), HeapIterator{})
-  return std::nullopt;
+  std::shared_lock<std::shared_mutex> lock1(cur_mtx);
+  std::shared_lock<std::shared_mutex> lock2(frozen_mtx);
+  std::vector<SearchItem> item_vec;                     
+  // current_table
+  auto it_opt = current_table->iters_monotony_predicate(predicate);
+  if(it_opt.has_value()) {
+    for(auto it = it_opt->first; it != it_opt->second; ++it) {
+      if(tranc_id != 0 && it.get_tranc_id() > tranc_id)
+        continue;
+      item_vec.push_back({it.get_key(), it.get_value(), 0, 0, it.get_tranc_id()});
+    }
+  }
+  // frozen_table
+  auto idx = 1;
+  for(std::shared_ptr<SkipList>& tb : frozen_tables) {
+    auto it_f_opt = tb->iters_monotony_predicate(predicate);
+    if(it_f_opt.has_value()) {
+      for(auto it = it_f_opt->first; it != it_f_opt->second; ++it) {
+        if(tranc_id != 0 && it.get_tranc_id() > tranc_id)
+          continue;
+        item_vec.push_back({it.get_key(), it.get_value(), idx, 0, it.get_tranc_id()});
+      }
+      idx++;
+    }
+  }
+  
+  HeapIterator begin(std::move(item_vec), tranc_id);
+  if (begin.is_end()) {
+      return std::nullopt;
+  }
+  return std::make_pair(std::move(begin), HeapIterator{});
 }
 } // namespace tiny_lsm
