@@ -17,7 +17,21 @@ std::vector<uint8_t> Block::encode(bool with_hash) {
   // ? 格式: [data段] + [offsets数组, 每项uint16_t] + [元素个数 uint16_t]
   // ? 若 with_hash == true, 末尾额外追加 uint32_t 的 CRC 校验值
   // ? CRC 覆盖除自身之外的所有字节
+  std::vector<uint8_t> bytes;
+  bytes.insert(bytes.end(), data.begin(), data.end());
+
+  for(auto& offset : offsets) {
+
+  }
   return {};
+}
+
+std::vector<uint8_t> Serialize_u16(uint16_t data) {
+  std::vector<uint8_t> res(2);
+  res.push_back(static_cast<uint8_t>(data & 0xFF)); // 低8位
+  res.push_back(static_cast<uint8_t>(data >> 8)); // 高8位‘
+
+  return res;
 }
 
 std::shared_ptr<Block> Block::decode(const std::vector<uint8_t> &encoded,
