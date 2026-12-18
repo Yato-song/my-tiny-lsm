@@ -1,45 +1,113 @@
 #include "block/block.h"
 #include "block/block_iterator.h"
+#include "utils/crc32.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace tiny_lsm {
 Block::Block(size_t capacity) : capacity(capacity) {}
 
-std::vector<uint8_t> Block::encode(bool with_hash) {
-  // TODO: Lab 3.1 编码单个类实例形成一段字节数组
-  // ? 格式: [data段] + [offsets数组, 每项uint16_t] + [元素个数 uint16_t]
-  // ? 若 with_hash == true, 末尾额外追加 uint32_t 的 CRC 校验值
-  // ? CRC 覆盖除自身之外的所有字节
-  std::vector<uint8_t> bytes;
-  bytes.insert(bytes.end(), data.begin(), data.end());
-
-  for(auto& offset : offsets) {
-
-  }
-  return {};
+static void append_u16(std::vector<uint8_t> &bytes, uint16_t value) {
+  bytes.push_back(static_cast<uint8_t>(value & 0xFF));
+  bytes.push_back(static_cast<uint8_t>(value >> 8));
 }
 
-std::vector<uint8_t> Serialize_u16(uint16_t data) {
-  std::vector<uint8_t> res(2);
-  res.push_back(static_cast<uint8_t>(data & 0xFF)); // 低8位
-  res.push_back(static_cast<uint8_t>(data >> 8)); // 高8位‘
+std::vector<uint8_t> Block::encode(bool with_hash) {
+  if (offsets.size() > UINT16_MAX) {
+    throw std::length_error("Block entry count exceeds uint16_t");
+  }
 
-  return res;
+  // [data][小端偏移表][条目数][可选 CRC32]
+  std::vector<uint8_t> bytes;
+  bytes.reserve(cur_size() + (with_hash ? sizeof(uint32_t) : 0));
+  bytes.insert(bytes.end(), data.begin(), data.end());
+  for (uint16_t offset : offsets) {
+    append_u16(bytes, offset);
+  }
+  append_u16(bytes, static_cast<uint16_t>(offsets.size()));
+
+  if (with_hash) {
+    const uint32_t crc = crc32_compute(bytes.data(), bytes.size());
+    for (int shift = 0; shift < 32; shift += 8) {
+      bytes.push_back(static_cast<uint8_t>(crc >> shift));
+    }
+  }
+  return bytes;
+}
+
+// 调用方先检查字段边界，再按 append_u16 的小端序还原整数。
+static uint16_t read_u16(const std::vector<uint8_t> &bytes, size_t pos) {
+  return bytes[pos] | (static_cast<uint16_t>(bytes[pos + 1]) << 8);
 }
 
 std::shared_ptr<Block> Block::decode(const std::vector<uint8_t> &encoded,
                                      bool with_hash) {
-  // TODO: Lab 3.1 解码字节数组形成类实例
-  // ? 从末尾读取元素个数, 若 with_hash 为 true 先校验 CRC
-  // ? 然后依次读取 offsets 和 data 段
-  return nullptr;
+  // 空 Block 也包含条目数。先检查最小长度，避免从末尾倒推时下溢。
+  const size_t crc_size = with_hash ? sizeof(uint32_t) : 0;
+  if (encoded.size() < sizeof(uint16_t) + crc_size) {
+    throw std::runtime_error("Block too short for entry count and checksum");
+  }
+
+  // check crc32
+  const size_t payload_size = encoded.size() - crc_size;
+  if (with_hash) {
+    // CRC32 覆盖 data、偏移表和条目数，校验值本身不参与计算。
+    uint32_t stored_crc = 0;
+    for (size_t i = 0; i < crc_size; ++i) {
+      stored_crc |= static_cast<uint32_t>(encoded[payload_size + i]) << (8 * i);
+    }
+    if (stored_crc != crc32_compute(encoded.data(), payload_size)) {
+      throw std::runtime_error("Block CRC32 mismatch");
+    }
+  }
+
+  // 偏移表紧挨着条目数，每项占 2 字节，表的起点也是 data 的终点。
+  const size_t count_pos = payload_size - sizeof(uint16_t);
+  const size_t count = read_u16(encoded, count_pos);
+  const size_t offsets_size = count * sizeof(uint16_t);
+  if (offsets_size > count_pos) {
+    throw std::runtime_error("Block offset table exceeds payload");
+  }
+  const size_t data_size = count_pos - offsets_size;
+  auto block = std::make_shared<Block>(payload_size);
+  block->offsets.reserve(count);
+
+  // Entry 连续存放，用长度字段推算下一条的起点，与偏移表逐项核对。
+  constexpr size_t fixed_size = 2 * sizeof(uint16_t) + sizeof(uint64_t);
+  size_t next_offset = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const uint16_t offset = read_u16(encoded, data_size + i * sizeof(uint16_t));
+    if (offset != next_offset || data_size - next_offset < fixed_size) {
+      throw std::runtime_error("Invalid Block entry offset or truncated entry");
+    }
+
+    // 先为两个长度字段和 tranc_id 留出空间，再检查变长的 key 和 value。
+    const size_t available = data_size - next_offset - fixed_size;
+    const size_t key_len = read_u16(encoded, offset);
+    if (key_len > available) {
+      throw std::runtime_error("Block key exceeds data section");
+    }
+    const size_t value_len = read_u16(encoded, offset + sizeof(uint16_t) + key_len);
+    if (value_len > available - key_len) {
+      throw std::runtime_error("Block value exceeds data section");
+    }
+    next_offset += fixed_size + key_len + value_len;
+    block->offsets.push_back(offset);
+  }
+  if (next_offset != data_size) {
+    throw std::runtime_error("Unexpected bytes after Block entries");
+  }
+
+  // 保留原始字节，查询时再按偏移读取具体的 key 和 value。
+  block->data.assign(encoded.begin(), encoded.begin() + data_size);
+  return block;
 }
 
 std::string Block::get_first_key() {
@@ -47,14 +115,7 @@ std::string Block::get_first_key() {
     return "";
   }
 
-  // 读取第一个key的长度（前2字节）
-  uint16_t key_len;
-  memcpy(&key_len, data.data(), sizeof(uint16_t));
-
-  // 读取key
-  std::string key(reinterpret_cast<char *>(data.data() + sizeof(uint16_t)),
-                  key_len);
-  return key;
+  return get_key_at(offsets.front());
 }
 
 size_t Block::get_offset_at(size_t idx) const {
@@ -66,31 +127,77 @@ size_t Block::get_offset_at(size_t idx) const {
 
 bool Block::add_entry(const std::string &key, const std::string &value,
                       uint64_t tranc_id, bool force_write) {
-  // TODO: Lab 3.1 添加一个键值对到block中
-  // ? 每条 entry 格式: [key_len:uint16_t][key][value_len:uint16_t][value][tranc_id:uint64_t]
-  // ? 若 !force_write 且当前容量不足则返回 false
-  // ? 成功添加后记录偏移到 offsets, 返回 true
-  return false;
+  // 强制写入可以突破容量限制，但长度、起始偏移和条目数都必须能用 16 位表示。
+  if (key.size() > UINT16_MAX || value.size() > UINT16_MAX ||
+      data.size() > UINT16_MAX || offsets.size() >= UINT16_MAX) {
+    return false;
+  }
+
+  // cur_size() 已包含块末尾的条目数，每次写入还要给偏移表增加一项。
+  const size_t entry_size = 2 * sizeof(uint16_t) + key.size() + value.size() +
+                            sizeof(uint64_t);
+  if (!force_write && cur_size() + entry_size + sizeof(uint16_t) > capacity) {
+    return false;
+  }
+
+  // 先为完整 Entry 留出空间，避免分配失败时留下只有偏移、没有数据的记录。
+  const size_t required = data.size() + entry_size;
+  if (required > data.capacity()) {
+    data.reserve(std::max(required, data.capacity() * 2));
+  }
+  offsets.push_back(static_cast<uint16_t>(data.size()));
+
+  // [key_len][key][value_len][value][tranc_id]，所有整数按小端序写入。
+  append_u16(data, static_cast<uint16_t>(key.size()));
+  data.insert(data.end(), key.begin(), key.end());
+  append_u16(data, static_cast<uint16_t>(value.size()));
+  data.insert(data.end(), value.begin(), value.end());
+  for (size_t i = 0; i < sizeof(tranc_id); ++i) {
+    data.push_back(static_cast<uint8_t>(tranc_id >> (8 * i)));
+  }
+  return true;
 }
 
-// 从指定偏移量获取entry的key
+// key 和 value 都按 [长度 2B][内容] 存放。读取后将 offset 移到下一字段，
+// 用 string_view 跳过不需要的字段时无需复制内容。
+static std::string_view read_field(const std::vector<uint8_t> &data,
+                                   size_t &offset) {
+  if (offset > data.size() || data.size() - offset < sizeof(uint16_t)) {
+    throw std::runtime_error("Missing Block field length");
+  }
+  const size_t length = read_u16(data, offset);
+  offset += sizeof(uint16_t);
+  if (length > data.size() - offset) {
+    throw std::runtime_error("Block field exceeds data section");
+  }
+
+  const char *start = reinterpret_cast<const char *>(data.data() + offset);
+  offset += length;
+  return std::string_view(start, length);
+}
+
 std::string Block::get_key_at(size_t offset) const {
-  // TODO: Lab 3.1 从指定偏移量获取entry的key
-  // ? 读取 data[offset] 处的 uint16_t key_len, 再取后续 key_len 个字节
-  return "";
+  return std::string(read_field(data, offset));
 }
 
-// 从指定偏移量获取entry的value
 std::string Block::get_value_at(size_t offset) const {
-  // TODO: Lab 3.1 从指定偏移量获取entry的value
-  // ? 先跳过 key_len + key, 再读取 uint16_t value_len, 最后取 value
-  return "";
+  read_field(data, offset); // 跳过 key，定位到 value_len
+  return std::string(read_field(data, offset));
 }
 
 uint64_t Block::get_tranc_id_at(size_t offset) const {
-  // TODO: Lab 3.1 从指定偏移量获取entry的tranc_id
-  // ? 先跳过 key 和 value, 读取末尾的 uint64_t tranc_id
-  return 0;
+  read_field(data, offset); // 跳过 key
+  read_field(data, offset); // 跳过 value
+  if (data.size() - offset < sizeof(uint64_t)) {
+    throw std::runtime_error("Truncated Block transaction ID");
+  }
+
+  // 事务 ID 按小端序存放，移位前先扩展到 64 位，保留高位字节。
+  uint64_t tranc_id = 0;
+  for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+    tranc_id |= static_cast<uint64_t>(data[offset + i]) << (8 * i);
+  }
+  return tranc_id;
 }
 
 // 比较指定偏移量处的key与目标key
@@ -99,13 +206,25 @@ int Block::compare_key_at(size_t offset, const std::string &target) const {
   return key.compare(target);
 }
 
-// 相同的key连续分布, 且相同的key的事务id从大到小排布
-// 这里的逻辑是找到最接近 tranc_id 的键值对的索引位置
+// 二分查找传入同一 key 的最左侧索引，后续版本按事务 ID 降序排列。
 int Block::adjust_idx_by_tranc_id(size_t idx, uint64_t tranc_id) {
-  // TODO: Lab3.1 不需要在Lab3.1中实现, 只是进行标记
-  // ? 后续实现事务后需要更新这里的实现
-  // ? tranc_id == 0: 向前找最小索引 (最大事务id) 版本
-  // ? tranc_id != 0: 找满足 tranc_id_ <= tranc_id 的最新版本
+  if (idx >= offsets.size()) {
+    return -1;
+  }
+
+  // 事务 ID 为 0 表示读取最新版本。
+  if (tranc_id == 0) {
+    return static_cast<int>(idx);
+  }
+
+  // 向右跳过比查询事务更新的版本，遇到下一个 key 就停止。
+  const auto key = get_key_at(offsets[idx]);
+  do {
+    if (get_tranc_id_at(offsets[idx]) <= tranc_id) {
+      return static_cast<int>(idx);
+    }
+    ++idx;
+  } while (is_same_key(idx, key));
   return -1;
 }
 
@@ -130,10 +249,32 @@ std::optional<std::string> Block::get_value_binary(const std::string &key,
 
 std::optional<size_t> Block::get_idx_binary(const std::string &key,
                                             uint64_t tranc_id) {
-  // TODO: Lab 3.1 使用二分查找获取key对应的索引
-  // ? 在 offsets 数组上做二分查找, 利用 compare_key_at 比较
-  // ? 找到后调用 adjust_idx_by_tranc_id 进行事务可见性修正
-  return std::nullopt;
+  if (offsets.empty()) {
+    return std::nullopt;
+  }
+
+  // 相等时继续向左收缩，确保找到该 key 的第一个版本。
+  size_t l = 0;
+  size_t r = offsets.size() - 1;
+  while (l < r) {
+    size_t mid = l + (r - l) / 2;
+    if (compare_key_at(offsets[mid], key) < 0) {
+      l = mid + 1;
+    } else {
+      r = mid;
+    }
+  }
+
+  if (!is_same_key(l, key)) {
+    return std::nullopt;
+  }
+
+  // 找到key的最左entry，继续校验tranc_id
+  const int idx = adjust_idx_by_tranc_id(l, tranc_id);
+  if (idx == -1) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(idx);
 }
 
 std::optional<

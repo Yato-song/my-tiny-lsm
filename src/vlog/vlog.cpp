@@ -1,4 +1,5 @@
 #include "vlog/vlog.h"
+#include "utils/crc32.h"
 #include "spdlog/spdlog.h"
 #include <cstdint>
 #include <cstring>
@@ -8,22 +9,6 @@
 #include <vector>
 
 namespace tiny_lsm {
-
-// Simple CRC32 implementation (polynomial 0xEDB88320)
-static uint32_t crc32_compute(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFF;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; ++j) {
-            if (crc & 1) {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    return crc ^ 0xFFFFFFFF;
-}
 
 std::shared_ptr<VLog> VLog::open(const std::string &path) {
     // TODO: Lab 6.1 打开或创建 VLog 文件

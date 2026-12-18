@@ -35,7 +35,7 @@ class Block : public std::enable_shared_from_this<Block> {
 private:
   std::vector<uint8_t> data;
   std::vector<uint16_t> offsets;
-  size_t capacity;
+  size_t capacity = 0;
 
   struct Entry {
     std::string key;
@@ -56,7 +56,7 @@ private:
 public:
   Block() = default;
   Block(size_t capacity);
-  // ! 这里的编码函数不包括 hash
+  // with_hash 为 true 时，末尾追加 4 字节 CRC32
   std::vector<uint8_t> encode(bool with_hash = true);
   // ! 这里的解码函数可指定切片是否包括 hash
   static std::shared_ptr<Block> decode(const std::vector<uint8_t> &encoded,
