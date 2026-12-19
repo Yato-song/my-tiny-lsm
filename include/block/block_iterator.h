@@ -36,6 +36,7 @@ public:
   bool operator!=(const BlockIterator &other) const;
   value_type operator*() const;
   bool is_end() const;
+  size_t index() const { return current_index; }
   uint64_t get_cur_tranc_id() const;
 
 private:

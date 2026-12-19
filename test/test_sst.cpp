@@ -197,6 +197,77 @@ TEST_F(SSTTest, LargeSST) {
   }
 }
 
+TEST_F(SSTTest, PointLookupAndIteration) {
+  SSTBuilder builder(256, false);
+  builder.add("a", "a5", 5);
+  builder.finish_block();
+  builder.add("b", "b4", 4);
+  builder.add("b", "b2", 2);
+  builder.add("d", "d1", 1);
+  auto sst = builder.build(1, "test_data/iteration.sst", nullptr);
+
+  // 覆盖范围外、块内缺失和整个 key 不可见三种未命中情况。
+  EXPECT_TRUE(sst->get("z", 0) == sst->end());
+  EXPECT_TRUE(sst->get("c", 0) == sst->end());
+  EXPECT_TRUE(sst->get("a", 3) == sst->end());
+  auto it = sst->begin(3);
+  ASSERT_TRUE(it == sst->get("b", 3));
+  EXPECT_EQ(it->second, "b2");
+  ++it;
+  EXPECT_EQ(it->first, "d");
+  ++it;
+  EXPECT_TRUE(it == sst->end());
+
+  // 从首块跨到下一块，分别验证默认遍历和保留所有版本的顺序。
+  for (bool keep_all : {false, true}) {
+    std::vector<std::string> values;
+    for (auto cur = sst->begin(0, keep_all); cur != sst->end(); ++cur) {
+      values.push_back(cur->second);
+    }
+    const std::vector<std::string> expected =
+        keep_all ? std::vector<std::string>{"a5", "b4", "b2", "d1"}
+                 : std::vector<std::string>{"a5", "b4", "d1"};
+    EXPECT_EQ(values, expected);
+  }
+}
+
+TEST_F(SSTTest, PredicateBlockBoundaries) {
+  SSTBuilder builder(256, false);
+  builder.add("a", "a1", 1);
+  builder.add("b", "b2", 2);
+  builder.finish_block();
+  builder.add("c", "c5", 5);
+  builder.finish_block();
+  builder.add("d", "d4", 4);
+  builder.add("d", "d2", 2);
+  builder.add("f", "f1", 1);
+  auto sst = builder.build(1, "test_data/boundaries.sst", nullptr);
+
+  // 匹配到块尾时，右端点应跳过不可见的整块和下一个 key 的新版本。
+  auto range = sst_iters_monotony_predicate(
+      sst, 2, [](const std::string &key) { return key <= "b" ? 0 : -1; });
+  ASSERT_TRUE(range.has_value());
+  auto [first, limit] = *range;
+  ASSERT_TRUE(limit.is_valid());
+  EXPECT_EQ(limit.value(), "d2");
+  ++first;
+  EXPECT_EQ(first.key(), "b");
+  ++first;
+  EXPECT_TRUE(first == limit);
+
+  auto tail = sst_iters_monotony_predicate(
+      sst, 2, [](const std::string &key) { return key < "c" ? 1 : 0; });
+  ASSERT_TRUE(tail.has_value());
+  EXPECT_EQ(tail->first.value(), "d2");
+  EXPECT_TRUE(tail->second == sst->end());
+
+  // c 在当前事务不可见，e 在块内的 key 范围中但实际不存在。
+  for (const std::string target : {"c", "e"}) {
+    EXPECT_FALSE(sst_iters_monotony_predicate(
+        sst, 2, [&](const std::string &key) { return target.compare(key); }));
+  }
+}
+
 TEST_F(SSTTest, LargeSSTPredicate) {
   SSTBuilder builder(4096, true); // 4KB blocks
   auto block_cache = std::make_shared<BlockCache>(

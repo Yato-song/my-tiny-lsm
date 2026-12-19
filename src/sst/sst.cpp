@@ -38,7 +38,53 @@ std::shared_ptr<SST> SST::open(size_t sst_id, FileObj file,
   // ?      调用 BlockMeta::decode_meta_from_slice
   // ?   4. 设置 first_key 和 last_key
   // ?   注: vlog 用于 WiscKey 模式下的 value 读取, 直接赋值给 sst->vlog_
-  return nullptr;
+
+  // 与 build() 的写入顺序一致，一次读出普通 SST 的 24 字节文件尾。
+  const size_t file_size = file.size();
+  if (file_size < OLD_FOOTER_SIZE) {
+    throw std::runtime_error("SST file too short for footer");
+  }
+  const size_t footer_offset = file_size - OLD_FOOTER_SIZE;
+  const auto footer = file.read_to_slice(footer_offset, OLD_FOOTER_SIZE);
+  auto sst = std::make_shared<SST>();
+  size_t pos = 0;
+  const auto read_field = [&](auto &field) {
+    std::memcpy(&field, footer.data() + pos, sizeof(field));
+    pos += sizeof(field);
+  };
+  // 解析 Extra 信息
+  read_field(sst->meta_block_offset);
+  read_field(sst->bloom_offset);
+  read_field(sst->min_tranc_id_);
+  read_field(sst->max_tranc_id_);
+
+  // 元数据区为 [meta_block_offset, bloom_offset)，先检查边界再计算长度。
+  const size_t meta_start = sst->meta_block_offset;
+  const size_t meta_end = sst->bloom_offset;
+  if (meta_start == 0 || meta_start >= meta_end || meta_end > footer_offset) {
+    throw std::runtime_error("Invalid SST metadata offsets");
+  }
+  const auto metadata = file.read_to_slice(meta_start, meta_end - meta_start);
+  sst->meta_entries = BlockMeta::decode_meta_from_slice(metadata);
+
+  // 第一块从文件开头开始，各块偏移必须递增，且全部位于元数据区之前。
+  const auto &entries = sst->meta_entries;
+  if (entries.empty() || entries.front().offset != 0) {
+    throw std::runtime_error("Missing or invalid first SST block");
+  }
+  for (size_t i = 1; i < entries.size(); ++i) {
+    if (entries[i].offset <= entries[i - 1].offset || entries[i].offset >= meta_start) {
+      throw std::runtime_error("Invalid SST block offset");
+    }
+  }
+
+  // 打开时只加载索引，保留文件句柄供后续按需读取 Block。
+  sst->first_key = entries.front().first_key;
+  sst->last_key = entries.back().last_key;
+  sst->sst_id = sst_id;
+  sst->file = std::move(file);
+  sst->block_cache = std::move(block_cache);
+  return sst;
 }
 
 void SST::del_sst() { file.del_file(); }
@@ -49,7 +95,21 @@ std::shared_ptr<Block> SST::read_block(int64_t block_idx) {
   // ? 读取数据后调用 Block::decode(data, true) 解码
   // ? 解码后存入 block_cache 并返回
   // ? block 大小: 相邻 meta_entries 的 offset 差值; 最后一个 block 到 meta_block_offset
-  return nullptr;
+
+  // find_block_idx 未命中时返回 -1，先检查索引再访问偏移表。
+  if (block_idx < 0 || static_cast<size_t>(block_idx) >= meta_entries.size()) {
+    return nullptr;
+  }
+
+  const size_t idx = static_cast<size_t>(block_idx);
+  const size_t start = meta_entries[idx].offset;
+  const size_t end = idx + 1 < meta_entries.size()
+                         ? meta_entries[idx + 1].offset
+                         : meta_block_offset;
+
+  // [start, end) 包含块末尾的 CRC32，由 decode 校验后还原 Block。
+  const auto bytes = file.read_to_slice(start, end - start);
+  return Block::decode(bytes, true);
 }
 
 int64_t SST::find_block_idx(const std::string &key) {
@@ -57,7 +117,23 @@ int64_t SST::find_block_idx(const std::string &key) {
   // ? 先用布隆过滤器快速排除 (bloom_filter->possibly_contains(key))
   // ? 再在 meta_entries 上二分查找: first_key <= key <= last_key
   // ? 若未找到合适 block 返回 -1
-  return 0;
+
+  // 在左闭右开区间 [left, right) 中，按每个块的首尾 key 缩小查找范围。
+  size_t left = 0;
+  size_t right = meta_entries.size();
+  while (left < right) {
+    const size_t mid = left + (right - left) / 2;
+    const auto &meta = meta_entries[mid];
+    if (key < meta.first_key) {
+      right = mid;
+    } else if (key > meta.last_key) {
+      left = mid + 1;
+    } else {
+      // 命中块的范围后，具体的 key 是否存在由块内查询确认。
+      return static_cast<int64_t>(mid);
+    }
+  }
+  return -1;
 }
 
 SstIterator SST::get(const std::string &key, uint64_t tranc_id) {
@@ -65,7 +141,12 @@ SstIterator SST::get(const std::string &key, uint64_t tranc_id) {
   // ? 先检查 key 是否在 [first_key, last_key] 范围内, 否则返回 end()
   // ? 再用 bloom_filter 快速排除
   // ? 返回 SstIterator(shared_from_this(), key, tranc_id)
-  throw std::runtime_error("Not implemented");
+
+  if (key < first_key || key > last_key) {
+    return end();
+  }
+  // 由 seek 定位候选块，并在块内查找该 key 的可见版本。
+  return SstIterator(shared_from_this(), key, tranc_id);
 }
 
 size_t SST::num_blocks() const { return meta_entries.size(); }
@@ -102,13 +183,19 @@ bool SST::is_wisckey() const { return storage_mode_ == 1; }
 SstIterator SST::begin(uint64_t tranc_id, bool keep_all_versions) {
   // TODO: Lab 3.6 返回起始位置迭代器
   // ? 返回 SstIterator(shared_from_this(), tranc_id, keep_all_versions)
-  throw std::runtime_error("Not implemented");
+
+  return SstIterator(shared_from_this(), tranc_id, keep_all_versions);
 }
 
 SstIterator SST::end() {
   // TODO: Lab 3.6 返回终止位置迭代器
   // ? 构造一个 SstIterator 并将 m_block_idx 设为 meta_entries.size(), m_block_it 设为 nullptr
-  throw std::runtime_error("Not implemented");
+
+  // 先构造空迭代器，避免每次调用 end() 都触发 seek_first() 读取首块。
+  SstIterator it(nullptr, 0);
+  it.m_sst = shared_from_this();
+  it.m_block_idx = num_blocks();
+  return it;
 }
 
 std::pair<uint64_t, uint64_t> SST::get_tranc_id_range() const {

@@ -27,12 +27,13 @@ class SstIterator : public BaseIterator {
 private:
   std::shared_ptr<SST> m_sst;
   int64_t m_block_idx;
-  uint64_t max_tranc_id_;
+  uint64_t max_tranc_id_; // 当前迭代器能够看到的最大事务ID
   std::shared_ptr<BlockIterator> m_block_it;
   mutable std::optional<value_type> cached_value; // 缓存当前值
   bool keep_all_versions_ = false;
 
   void update_current() const;
+  void seek_first_visible_block(size_t start);
   void set_block_idx(size_t idx);
   void set_block_it(std::shared_ptr<BlockIterator> it);
 
