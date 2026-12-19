@@ -25,7 +25,6 @@ public:
                 bool keep_all_versions = false);
   BlockIterator(std::shared_ptr<Block> b, const std::string &key,
                 uint64_t tranc_id, bool keep_all_versions = false);
-  // BlockIterator(std::shared_ptr<Block> b, uint64_t tranc_id);
   BlockIterator()
       : block(nullptr), current_index(0), tranc_id_(0) {} // end iterator
 
@@ -36,7 +35,7 @@ public:
   bool operator==(const BlockIterator &other) const;
   bool operator!=(const BlockIterator &other) const;
   value_type operator*() const;
-  bool is_end();
+  bool is_end() const;
   uint64_t get_cur_tranc_id() const;
 
 private:

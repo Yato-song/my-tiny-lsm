@@ -30,6 +30,7 @@
  */
 
 namespace tiny_lsm {
+
 class BlockMeta {
   friend class BlockMetaTest;
 

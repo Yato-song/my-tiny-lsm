@@ -1,6 +1,9 @@
 #include "block/blockmeta.h"
 #include "logger/logger.h"
+#include <cstring>
+#include <functional>
 #include <gtest/gtest.h>
+#include <string_view>
 
 using namespace ::tiny_lsm;
 
@@ -99,6 +102,47 @@ TEST_F(BlockMetaTest, ErrorHandlingTest) {
   std::vector<uint8_t> invalid_data = {0x00, 0x01, 0x02};
   EXPECT_THROW(BlockMeta::decode_meta_from_slice(invalid_data),
                std::runtime_error);
+}
+
+TEST_F(BlockMetaTest, InvalidMetadataTest) {
+  auto metas = createTestMetas();
+  std::vector<uint8_t> bytes;
+  BlockMeta::encode_meta_to_slice(metas, bytes);
+
+  // 条目数不参与哈希，少报和多报都应被拒绝。
+  for (uint32_t count : {2u, 4u, UINT32_MAX}) {
+    auto invalid = bytes;
+    std::memcpy(invalid.data(), &count, sizeof(count));
+    EXPECT_THROW(BlockMeta::decode_meta_from_slice(invalid), std::runtime_error);
+  }
+
+  bytes.back() ^= 1;
+  EXPECT_THROW(BlockMeta::decode_meta_from_slice(bytes), std::runtime_error);
+
+  // 重新计算哈希，让解码器实际走到 key 长度检查。
+  const uint16_t length = UINT16_MAX;
+  std::memcpy(bytes.data() + 2 * sizeof(uint32_t), &length, sizeof(length));
+  const std::string_view entries(
+      reinterpret_cast<const char *>(bytes.data() + sizeof(uint32_t)),
+      bytes.size() - 2 * sizeof(uint32_t));
+  const uint32_t hash = static_cast<uint32_t>(std::hash<std::string_view>{}(entries));
+  std::memcpy(bytes.data() + bytes.size() - sizeof(hash), &hash, sizeof(hash));
+  EXPECT_THROW(BlockMeta::decode_meta_from_slice(bytes), std::runtime_error);
+}
+
+TEST_F(BlockMetaTest, FieldSizeLimitTest) {
+  std::vector<BlockMeta> metas = {{UINT32_MAX, "", std::string(UINT16_MAX, 'z')}};
+  std::vector<uint8_t> bytes;
+  BlockMeta::encode_meta_to_slice(metas, bytes);
+  auto decoded = BlockMeta::decode_meta_from_slice(bytes);
+  ASSERT_EQ(decoded.size(), 1);
+  EXPECT_EQ(decoded.front().offset, UINT32_MAX);
+  EXPECT_EQ(decoded.front().last_key, metas.front().last_key);
+
+  const auto original = bytes;
+  metas.front().last_key.push_back('z');
+  EXPECT_THROW(BlockMeta::encode_meta_to_slice(metas, bytes), std::length_error);
+  EXPECT_EQ(bytes, original);
 }
 
 // 修改大数据量测试，确保 key 有序

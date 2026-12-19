@@ -119,25 +119,9 @@ std::pair<uint64_t, uint64_t> SST::get_tranc_id_range() const {
 // SSTBuilder
 // **************************************************
 
-SSTBuilder::SSTBuilder(size_t block_size, bool has_bloom) : block(block_size) {
+SSTBuilder::SSTBuilder(size_t block_size, bool has_bloom)
+    : block(block_size), block_size(block_size) {
   // 初始化第一个block
-  if (has_bloom) {
-    bloom_filter = std::make_shared<BloomFilter>(
-        TomlConfig::getInstance().getBloomFilterExpectedSize(),
-        TomlConfig::getInstance().getBloomFilterExpectedErrorRate());
-  }
-  meta_entries.clear();
-  data.clear();
-  first_key.clear();
-  last_key.clear();
-}
-
-SSTBuilder::SSTBuilder(size_t block_size, bool has_bloom,
-                       std::shared_ptr<VLog> vlog,
-                       size_t wisckey_threshold)
-    : block(block_size), vlog_(std::move(vlog)),
-      wisckey_threshold_(wisckey_threshold), storage_mode_(1) {
-  // WiscKey 模式构造函数: vlog 用于大 value 分离存储
   if (has_bloom) {
     bloom_filter = std::make_shared<BloomFilter>(
         TomlConfig::getInstance().getBloomFilterExpectedSize(),
@@ -151,15 +135,28 @@ SSTBuilder::SSTBuilder(size_t block_size, bool has_bloom,
 
 void SSTBuilder::add(const std::string &key, const std::string &value,
                      uint64_t tranc_id) {
-  // TODO: Lab 3.5 添加键值对
-  // ? 记录 first_key (第一次调用时)
-  // ? 向 bloom_filter 中 add key
-  // ? 更新 max_tranc_id_ / min_tranc_id_
-  // ? WiscKey 模式下: 若 value 非空且超过 wisckey_threshold_, 将 value 写入 vlog
-  // ?   并将 vlog 引用 [offset:8][size:4] 作为 actual_value
-  // ? 尝试向 block 添加 entry; 若返回 false (block满) 先调用 finish_block() 再添加
-  // ? 注意: 相同 key 必须在同一个 block 中 (force_write = key == last_key)
-  // ? 更新 last_key
+  if (key.size() > UINT16_MAX || value.size() > UINT16_MAX) {
+    throw std::length_error("SST entry exceeds Block field size limit");
+  }
+
+  // 空块允许放入一条超出目标块大小的记录。同一 key 的版本必须留在同一块。
+  const bool force_write = block.is_empty() || key == last_key;
+  if (!block.add_entry(key, value, tranc_id, force_write)) {
+    if (force_write) {
+      throw std::length_error("SST entry cannot fit in the current Block format");
+    }
+    finish_block();
+    // 旧块拒绝的记录是新块的第一条，必须重新写入。
+    if (!block.add_entry(key, value, tranc_id, true)) {
+      throw std::length_error("SST entry cannot fit in an empty Block");
+    }
+  }
+
+  // 空字符串也是合法的 key，用条目数判断是否刚写入块首。
+  if (block.size() == 1) {
+    first_key = key;
+  }
+  last_key = key;
 }
 
 size_t SSTBuilder::real_size() const { return data.size() + block.cur_size(); }
@@ -167,10 +164,29 @@ size_t SSTBuilder::real_size() const { return data.size() + block.cur_size(); }
 size_t SSTBuilder::estimated_size() const { return data.size(); }
 
 void SSTBuilder::finish_block() {
-  // TODO: Lab 3.5 构建块
-  // ? 将当前 block 编码并追加到 data, 同时向 meta_entries 添加元数据
-  // ? 然后重置 block 为新的空 Block
-  // ? meta_entries 记录: (当前data起始偏移, first_key, last_key)
+  if (block.is_empty()) {
+    return;
+  }
+
+  // 追加前的 data 长度就是当前块在 SST 中的起始偏移，编码包含 CRC32。
+  const auto encoded = block.encode(true);
+  const size_t offset = data.size();
+  if (encoded.size() > UINT32_MAX - offset) {
+    throw std::length_error("SST block section exceeds 32-bit offset limit");
+  }
+
+  // 插入block元数据信息，并把block序列化插入data
+  meta_entries.emplace_back(offset, first_key, last_key);
+  try {
+    data.insert(data.end(), encoded.begin(), encoded.end());
+  } catch (...) {
+    meta_entries.pop_back();
+    throw;
+  }
+
+  block = Block(block_size);
+  first_key.clear();
+  last_key.clear();
 }
 
 std::shared_ptr<SST>
@@ -181,11 +197,55 @@ SSTBuilder::build(size_t sst_id, const std::string &path,
   // ? 2. 若 meta_entries 为空则抛出异常
   // ? 3. 编码元数据块并追加到 data (BlockMeta::encode_meta_to_slice)
   // ? 4. 追加 Bloom Filter 编码
-  // ? 5. 写入 footer (老格式 24B 或 WiscKey 26B):
+  // ? 5. 写入 24 字节的 footer:
   // ?    [meta_offset:uint32][bloom_offset:uint32][min_tranc_id:uint64][max_tranc_id:uint64]
-  // ?    WiscKey 额外: [storage_mode_:uint8][WISCKEY_MAGIC:uint8]
   // ? 6. 调用 FileObj::create_and_write 写文件
   // ? 7. 构造并返回 SST 对象
-  return nullptr;
+
+  // 最后一个 Block 即使没满也要写入。finish_block 会跳过空块。
+  finish_block();
+  if (meta_entries.empty()) {
+    throw std::runtime_error("Cannot build an empty SST");
+  }
+
+  std::vector<uint8_t> metadata;
+  BlockMeta::encode_meta_to_slice(meta_entries, metadata);
+  if (metadata.size() > UINT32_MAX - data.size()) {
+    throw std::length_error("SST metadata exceeds 32-bit offset limit");
+  }
+
+  auto sst = std::make_shared<SST>();
+  sst->sst_id = sst_id;
+  sst->block_cache = std::move(block_cache);
+  sst->meta_entries = meta_entries;
+  // 文件的首尾 key 取自第一块和最后一块，当前块已在 finish_block 中重置。
+  sst->first_key = meta_entries.front().first_key;
+  sst->last_key = meta_entries.back().last_key;
+  sst->meta_block_offset = static_cast<uint32_t>(data.size());
+  sst->bloom_offset = static_cast<uint32_t>(data.size() + metadata.size());
+
+  // 单独拼接文件，写入失败后重试时不会重复追加元数据和文件尾。
+  std::vector<uint8_t> bytes;
+  bytes.reserve(static_cast<size_t>(sst->bloom_offset) + OLD_FOOTER_SIZE);
+  bytes.insert(bytes.end(), data.begin(), data.end());
+  bytes.insert(bytes.end(), metadata.begin(), metadata.end());
+
+  // 本节元数据后直接跟 24 字节文件尾，预留字段沿用默认值。
+  const auto append_field = [&bytes](auto value) {
+    const size_t pos = bytes.size();
+    bytes.resize(pos + sizeof(value));
+    std::memcpy(bytes.data() + pos, &value, sizeof(value));
+  };
+  append_field(sst->meta_block_offset);
+  append_field(sst->bloom_offset);
+  append_field(sst->min_tranc_id_);
+  append_field(sst->max_tranc_id_);
+
+  const size_t file_size = bytes.size();
+  sst->file = FileObj::create_and_write(path, std::move(bytes));
+  if (sst->file.size() != file_size) {
+    throw std::runtime_error("Unexpected SST file size after writing: " + path);
+  }
+  return sst;
 }
 } // namespace tiny_lsm

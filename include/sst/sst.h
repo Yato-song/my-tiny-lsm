@@ -127,8 +127,8 @@ public:
 class SSTBuilder {
 private:
   Block block;
-  std::string first_key;
-  std::string last_key;
+  std::string first_key; // 当前Block中的第一个key
+  std::string last_key; // 当前Block中的最后一个key
   std::vector<BlockMeta> meta_entries;
   std::vector<uint8_t> data;
   size_t block_size;
@@ -136,18 +136,13 @@ private:
   uint64_t min_tranc_id_ = UINT64_MAX;
   uint64_t max_tranc_id_ = 0;
 
-  // WiscKey fields
-  uint8_t storage_mode_ = 0;
-  std::shared_ptr<VLog> vlog_;
-  size_t wisckey_threshold_ = 0;
-
 public:
-  // 创建一个sst构建器, 指定目标block的大小 (inline mode)
+  // 指定目标块大小，键和值直接写入 Block。
   SSTBuilder(size_t block_size, bool has_bloom);
 
-  // WiscKey constructor: values larger than wisckey_threshold go to vlog
-  SSTBuilder(size_t block_size, bool has_bloom,
-             std::shared_ptr<VLog> vlog, size_t wisckey_threshold);
+  // 兼容已有调用方，额外参数不参与构建。
+  SSTBuilder(size_t block_size, bool has_bloom, std::shared_ptr<VLog>, size_t)
+      : SSTBuilder(block_size, has_bloom) {}
 
   // 添加一个key-value对
   void add(const std::string &key, const std::string &value, uint64_t tranc_id);

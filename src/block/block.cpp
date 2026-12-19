@@ -280,29 +280,38 @@ std::optional<size_t> Block::get_idx_binary(const std::string &key,
 std::optional<
     std::pair<std::shared_ptr<BlockIterator>, std::shared_ptr<BlockIterator>>>
 Block::iters_preffix(uint64_t tranc_id, const std::string &preffix) {
-  // TODO: Lab 3.3 获取前缀匹配的区间迭代器
-  // ? 将前缀匹配转化为单调谓词, 调用 get_monotony_predicate_iters
-  // ? 谓词: -key.compare(0, preffix.size(), preffix)
-  return std::nullopt;
+  // 用目标前缀比较 key 的前几个字节，正值表示当前 key 太小。
+  const std::string_view prefix = preffix;
+  return get_monotony_predicate_iters(tranc_id, [prefix](std::string_view key) {
+    return prefix.compare(key.substr(0, prefix.size()));
+  });
 }
 
-// 返回第一个满足谓词的位置和最后一个满足谓词的位置
-// 如果不存在, 返回nullopt
-// 谓词作用于key, 且保证满足谓词的结果只在一段连续的区间内, 例如前缀匹配的谓词
-// 返回的区间是闭区间, 开区间需要手动对返回值自增
-// predicate返回值:
-//   0: 满足谓词
-//   >0: 不满足谓词, 需要向右移动
-//   <0: 不满足谓词, 需要向左移动
+// 按 key 升序，谓词结果依次为正、零、负。两次二分定位零值区间 [first, limit)。
 std::optional<
     std::pair<std::shared_ptr<BlockIterator>, std::shared_ptr<BlockIterator>>>
 Block::get_monotony_predicate_iters(
     uint64_t tranc_id, std::function<int(const std::string &)> predicate) {
-  // TODO: Lab 3.3 使用二分查找获取满足谓词的区间迭代器
-  // ? 第一次二分: 找到 first (满足谓词的最左边索引)
-  // ? 第二次二分: 找到 last  (满足谓词的最右边索引)
-  // ? 返回 [BlockIterator(first), BlockIterator(last+1)]
-  return std::nullopt;
+  const auto first = std::partition_point(
+      offsets.begin(), offsets.end(),
+      [&](uint16_t offset) { return predicate(get_key_at(offset)) > 0; });
+  const auto limit = std::partition_point(
+      first, offsets.end(),
+      [&](uint16_t offset) { return predicate(get_key_at(offset)) == 0; });
+  if (first == limit) {
+    return std::nullopt;
+  }
+
+  // 两端都跳过不可见版本，保证 ++ 能到达尾迭代器。重合时区间内没有可见记录。
+  auto block = shared_from_this();
+  auto begin_it = std::make_shared<BlockIterator>(
+      block, first - offsets.begin(), tranc_id);
+  auto end_it = std::make_shared<BlockIterator>(
+      block, limit - offsets.begin(), tranc_id);
+  if (*begin_it == *end_it) {
+    return std::nullopt;
+  }
+  return std::make_pair(begin_it, end_it);
 }
 
 Block::Entry Block::get_entry_at(size_t offset) const {
@@ -322,14 +331,12 @@ size_t Block::cur_size() const {
 bool Block::is_empty() const { return offsets.empty(); }
 
 BlockIterator Block::begin(uint64_t tranc_id) {
-  // TODO: Lab 3.2 获取begin迭代器
-  // ? 返回指向第 0 个 entry 的迭代器: BlockIterator(shared_from_this(), 0, tranc_id)
-  return BlockIterator(nullptr, 0, 0);
+  // 迭代器持有 Block 的共享所有权，构造时会跳过开头不可见的版本。
+  return BlockIterator(shared_from_this(), 0, tranc_id);
 }
 
 BlockIterator Block::end() {
-  // TODO: Lab 3.2 获取end迭代器
-  // ? 返回指向末尾 (offsets.size()) 的迭代器
-  return BlockIterator(nullptr, 0, 0);
+  // 尾后位置与 begin 属于同一个 Block，索引等于条目数。
+  return BlockIterator(shared_from_this(), size(), 0);
 }
 } // namespace tiny_lsm
