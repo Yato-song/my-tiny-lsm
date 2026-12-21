@@ -126,7 +126,7 @@ public:
 
 class SSTBuilder {
 private:
-  Block block;
+  Block block; // 当前正在写的block
   std::string first_key; // 当前Block中的第一个key
   std::string last_key; // 当前Block中的最后一个key
   std::vector<BlockMeta> meta_entries;

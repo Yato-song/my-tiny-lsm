@@ -12,9 +12,12 @@
 #include <cstddef>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <regex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -35,6 +38,47 @@ LSMEngine::LSMEngine(std::string path) : data_dir(path) {
   // ? 6. next_sst_id 自增
   // ? 7. 对各层 sst_id_list 排序; L0 层需要 reverse (越大的 id 越新, 优先查询)
   init_spdlog_file();
+  const auto &config = TomlConfig::getInstance();
+  block_cache = std::make_shared<BlockCache>(config.getLsmBlockCacheCapacity(),
+                                             config.getLsmBlockCacheK());
+  std::filesystem::create_directories(data_dir);
+  vlog_ = VLog::open(data_dir + "/vlog.data");
+
+  // 从 sst_{id}.{level} 恢复各层索引，跳过日志等其他文件。
+  const std::regex sst_pattern(R"(sst_([0-9]+)\.([0-9]+))");
+  for (const auto &entry : std::filesystem::directory_iterator(data_dir)) {
+    const auto name = entry.path().filename().string();
+    std::smatch match;
+    if (!std::regex_match(name, match, sst_pattern) || !entry.is_regular_file()) {
+      continue;
+    }
+
+    const size_t id = std::stoull(match[1].str());
+    const size_t level = std::stoull(match[2].str());
+    if (ssts.contains(id)) {
+      throw std::runtime_error("Duplicate SST ID: " + name);
+    }
+    auto file = FileObj::open(entry.path().string(), false);
+    ssts.emplace(id, SST::open(id, std::move(file), block_cache, vlog_));
+    level_sst_ids[level].push_back(id);
+    next_sst_id = std::max(next_sst_id, id);
+    cur_max_level = std::max(cur_max_level, level);
+  }
+
+  if (next_sst_id == std::numeric_limits<size_t>::max()) {
+    throw std::overflow_error("SST ID space exhausted");
+  }
+  ++next_sst_id;
+
+  // 目录遍历顺序不固定。L0 的 key 范围可能重叠，查询时优先访问新文件。
+  for (auto &[level, ids] : level_sst_ids) {
+    // 在 Tiny-LSM 当前的 Full Compaction 设计中，新的 SST 按照 Key 从小到大的顺序依次生成，
+    // 同时 SST ID 也递增分配，因此可以通过 ID 升序恢复 Key 范围顺序。
+    std::sort(ids.begin(), ids.end());
+    if (level == 0) {
+      std::reverse(ids.begin(), ids.end());
+    }
+  }
 }
 
 LSMEngine::~LSMEngine() = default;
@@ -46,7 +90,23 @@ LSMEngine::get(const std::string &key, uint64_t tranc_id) {
   // ? 2. 加 ssts_mtx 读锁, 遍历 L0 的 sst_ids (越大越新), 通过 sst->get() 查询
   // ? 3. 遍历 L1 及以上各层, 对每层做二分查找确定 key 所在的 SST 文件
   // ? 注意: value 为空字符串表示 key 已被删除, 此时返回 nullopt
-  return std::nullopt;
+
+  // 查memtable
+  auto it_mt = memtable.get(key, tranc_id);
+  if(!it_mt.is_end()) {
+    auto kv = *it_mt;
+    if(kv.second == "") {
+      // 已删除
+      return std::nullopt;
+    }
+
+    return std::make_pair(kv.second, it_mt.get_tranc_id());
+  }
+
+  //TODO: 这里这种实现导致get无法和flush和compact并发执行，是严重的性能瓶颈。
+  // 后续需要参考leveldb的VersionSet进行优化
+  std::shared_lock<std::shared_mutex> lock(ssts_mtx);
+  return sst_get_(key, tranc_id);
 }
 
 std::vector<
@@ -56,47 +116,125 @@ LSMEngine::get_batch(const std::vector<std::string> &keys, uint64_t tranc_id) {
   // ? 1. 先从 memtable 批量查询: memtable.get_batch(keys, tranc_id)
   // ? 2. 若有未命中项, 加读锁后依次查 L0 各 SST 文件
   // ? 3. 若仍有未命中, 对各高层 SST 做二分查找补全结果
-  return {};
+  auto results = memtable.get_batch(keys, tranc_id);
+  std::shared_lock<std::shared_mutex> lock(ssts_mtx, std::defer_lock);
+  for (auto &[key, record] : results) {
+    if (record) {
+      // 命中删除标记也要停止查询，避免读到 SST 中的旧值。
+      if (record->first.empty()) {
+        record.reset();
+      }
+      continue;
+    }
+
+    // 首次未命中时才加锁，后续查询复用同一把读锁。
+    if (!lock.owns_lock()) {
+      lock.lock();
+    }
+    record = sst_get_(key, tranc_id);
+  }
+  return results;
 }
 
 std::optional<std::pair<std::string, uint64_t>>
 LSMEngine::sst_get_(const std::string &key, uint64_t tranc_id) {
   // TODO: Lab 4.2 sst 内部查询 (不查 memtable)
   // ? 逻辑与 get() 的 SST 部分相同, 先 L0 后 L1+
+  // 调用方已持有 ssts_mtx，避免重复加锁。
+
+  // 查level 0 SST
+  // level 0 不存在时，继续查询更高层。
+  if (auto l0 = level_sst_ids.find(0); l0 != level_sst_ids.end()) {
+    for (auto id : l0->second) {
+      auto it_sst = ssts.at(id)->get(key, tranc_id);
+      if (it_sst.is_end()) {
+        continue;
+      }
+
+      auto kv = *it_sst;
+      if (kv.second.empty()) {
+        return std::nullopt;
+      }
+      return std::make_pair(kv.second, it_sst.get_cur_tranc_id());
+    }
+  }
+
+  // 查L1及以上层
+  for (const auto &[level, ids] : level_sst_ids) {
+    if (level == 0 || ids.empty()) {
+      continue;
+    }
+
+    // 二分查找本层key对应的sst index
+    size_t l = 0;
+    size_t r = ids.size() - 1;
+    while (l < r) {
+      size_t mid = l + (r - l + 1) / 2;
+      auto cur_key = ssts.at(ids[mid])->get_first_key();
+      if(key < cur_key) {
+        r = mid - 1;
+      } else {
+        l = mid;
+      }
+    }
+
+    const auto &des_sst = ssts.at(ids[r]);
+    if(key < des_sst->get_first_key() || key > des_sst->get_last_key()) {
+      // 本层sst中没有 继续下一层
+      continue;
+    }
+
+    auto it_sst = des_sst->get(key, tranc_id);
+    if(it_sst.is_end()) {
+      continue;
+    }
+
+    auto kv = *it_sst;
+    if(kv.second == "") {
+      return std::nullopt;
+    }
+
+    return std::make_pair(kv.second, it_sst.get_cur_tranc_id());
+
+  }
+
+  // 所有level均为找到
   return std::nullopt;
 }
 
 uint64_t LSMEngine::put(const std::string &key, const std::string &value,
                         uint64_t tranc_id) {
-  // TODO: Lab 4.1 插入
-  // ? 调用 memtable.put(key, value, tranc_id)
-  // ? 若 memtable 总大小 >= LsmTolMemSizeLimit 则调用 flush() 并返回其结果
-  // ? 否则返回 0
+  memtable.put(key, value, tranc_id);
+  if (memtable.get_total_size() >= TomlConfig::getInstance().getLsmTolMemSizeLimit()) {
+    return flush();
+  }
   return 0;
 }
 
 uint64_t LSMEngine::put_batch(
     const std::vector<std::pair<std::string, std::string>> &kvs,
     uint64_t tranc_id) {
-  // TODO: Lab 4.1 批量插入
-  // ? 调用 memtable.put_batch(kvs, tranc_id)
-  // ? 若超限则 flush() 并返回其结果
+  memtable.put_batch(kvs, tranc_id);
+  if (memtable.get_total_size() >= TomlConfig::getInstance().getLsmTolMemSizeLimit()) {
+    return flush();
+  }
   return 0;
 }
 
 uint64_t LSMEngine::remove(const std::string &key, uint64_t tranc_id) {
-  // TODO: Lab 4.1 删除
-  // ? 在 LSM 中，删除实际上是插入一个空值
-  // ? 调用 memtable.remove(key, tranc_id)
-  // ? 若超限则 flush() 并返回其结果
+  memtable.remove(key, tranc_id);
+  if (memtable.get_total_size() >= TomlConfig::getInstance().getLsmTolMemSizeLimit()) {
+    return flush();
+  }
   return 0;
 }
 
 uint64_t LSMEngine::remove_batch(const std::vector<std::string> &keys,
                                  uint64_t tranc_id) {
-  // TODO: Lab 4.1 批量删除
-  // ? 调用 memtable.remove_batch(keys, tranc_id)
-  // ? 若超限则 flush() 并返回其结果
+  memtable.remove_batch(keys, tranc_id);
+  if (memtable.get_total_size() >= TomlConfig::getInstance().getLsmTolMemSizeLimit()) {
+    return flush();
+  }
   return 0;
 }
 
@@ -141,7 +279,39 @@ uint64_t LSMEngine::flush() {
   // ? 6. 更新 ssts 和 level_sst_ids[0] (push_front 保证新的在前)
   // ? 7. 将 flushed_tranc_ids 通知给 tran_manager
   // ? 8. 返回新 SST 的 max_tranc_id
-  return 0;
+  if(memtable.get_total_size() == 0) {
+    return 0;
+  }
+
+  std::unique_lock<std::shared_mutex> lock(ssts_mtx);
+
+  if(level_sst_ids[0].size() >= TomlConfig::getInstance().getLsmSstLevelRatio()) {
+    full_compact(0);
+  }
+
+  auto new_sst_id = next_sst_id++;
+  // 检查sst_id是否已存在
+  if(ssts.contains(new_sst_id)) {
+    throw std::runtime_error("Duplicate SST ID detected");
+  }
+
+  // 构造SSTBuilder
+  SSTBuilder builder(TomlConfig::getInstance().getLsmBlockSize(), true);
+  auto sst_path = get_sst_path(new_sst_id, 0);
+  std::vector<uint64_t> tranc_ids;
+  std::shared_ptr<SST> sst = memtable.flush_last(builder, sst_path, new_sst_id, tranc_ids, block_cache);
+  if(!sst) {
+    // memtable为空，无数据可flush。这种情况可能是两个并发flush导致，所以此处可能出现sst == nullptr的情况
+    // 所以做二次检查
+    return 0;
+  }
+  // 更新level_sst_ids && ssts
+  level_sst_ids[0].push_front(new_sst_id);
+  ssts[new_sst_id] = sst;
+
+  // TODO: 将 flushed_tranc_ids 通知给 tran_manager
+
+  return sst->get_tranc_id_range().second;
 }
 
 std::string LSMEngine::get_sst_path(size_t sst_id, size_t target_level) {
