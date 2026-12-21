@@ -1,6 +1,7 @@
 #include "config/config.h"
 #include "consts.h"
 #include "logger/logger.h"
+#include "sst/concact_iterator.h"
 #include "sst/sst.h"
 #include "sst/sst_iterator.h"
 #include <filesystem>
@@ -311,6 +312,67 @@ TEST_F(SSTTest, LargeSSTPredicate) {
   }
   EXPECT_EQ(iter_begin.key(), "key400");
   EXPECT_EQ(iter_end.key(), "key501");
+}
+
+TEST_F(SSTTest, ConcactSkipsInvisibleFiles) {
+  std::vector<std::shared_ptr<SST>> files;
+  for (const std::string key : {"a", "b", "c", "d", "e", "f"}) {
+    SSTBuilder builder(64, false);
+    builder.add(key, key + "1", key == "b" || key == "e" ? 2 : 8);
+    files.push_back(builder.build(files.size() + 1, "test_data/" + key, nullptr));
+  }
+
+  ConcactIterator end({}, 3);
+  ConcactIterator hidden(files, 1);
+  EXPECT_EQ(hidden, end);
+  EXPECT_FALSE(hidden.is_valid());
+  ConcactIterator it(files, 3);
+  ASSERT_TRUE(it.is_valid());
+  EXPECT_EQ(it.key(), "b");
+  EXPECT_EQ(it->second, "b1");
+  auto copy = it;
+  EXPECT_EQ(copy, it);
+  ++it;
+  ASSERT_TRUE(it.is_valid());
+  EXPECT_NE(copy, it);
+  EXPECT_EQ(copy.key(), "b");
+  EXPECT_EQ((*it).first, "e");
+  EXPECT_EQ(it.value(), "e1");
+  ++it;
+  EXPECT_EQ(it, end);
+  EXPECT_TRUE(it.is_end());
+  ++it;
+  EXPECT_EQ(it, end);
+  EXPECT_THROW(*it, std::runtime_error);
+}
+
+TEST_F(SSTTest, ConcactPreservesVersionsAndTombstones) {
+  SSTBuilder first(32, false), second(32, false);
+  first.add("a", "new", 5);
+  first.add("a", "old", 2);
+  first.add("b", "", 6);
+  second.add("c", "last", 7);
+  std::vector<std::shared_ptr<SST>> files{
+      first.build(10, "test_data/first", nullptr),
+      second.build(20, "test_data/second", nullptr)};
+
+  ConcactIterator it(files, 0, true);
+  for (auto id : {5, 2, 6, 7}) {
+    ASSERT_TRUE(it.is_valid());
+    EXPECT_EQ(it.get_tranc_id(), id);
+    ++it;
+  }
+  EXPECT_TRUE(it.is_end());
+
+  ConcactIterator latest(files, 0);
+  EXPECT_EQ(latest.value(), "new");
+  ++latest;
+  EXPECT_EQ(latest.key(), "b");
+  EXPECT_TRUE(latest.value().empty());
+  ++latest;
+  EXPECT_EQ(latest.key(), "c");
+  ++latest;
+  EXPECT_TRUE(latest.is_end());
 }
 
 int main(int argc, char **argv) {

@@ -14,7 +14,10 @@ private:
   uint64_t max_tranc_id_;
   bool keep_all_versions_ = false;
 
+  void seek_visible_sst();
+
 public:
+  // 输入为同一层中按 key 升序排列、范围互不重叠的 SST。
   ConcactIterator(std::vector<std::shared_ptr<SST>> ssts, uint64_t tranc_id,
                   bool keep_all_versions = false);
 
