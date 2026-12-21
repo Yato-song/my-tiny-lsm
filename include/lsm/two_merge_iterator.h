@@ -9,8 +9,8 @@ namespace tiny_lsm {
 
 class TwoMergeIterator : public BaseIterator {
 private:
-  std::shared_ptr<BaseIterator> it_a;
-  std::shared_ptr<BaseIterator> it_b;
+  std::shared_ptr<BaseIterator> it_a; // 高优先级
+  std::shared_ptr<BaseIterator> it_b; // 低优先级
   bool choose_a = false;
   mutable std::shared_ptr<value_type> current; // 用于存储当前元素
   uint64_t max_tranc_id_ = 0;

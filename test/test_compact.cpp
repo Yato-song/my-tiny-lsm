@@ -3,6 +3,8 @@
 #include "logger/logger.h"
 #include "lsm/engine.h"
 #include "lsm/transaction.h"
+#include "lsm/two_merge_iterator.h"
+#include "sst/concact_iterator.h"
 #include <cstdlib>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -405,6 +407,83 @@ TEST_F(CompactTest, TombstoneDefaultConfig) {
     if (fail_count > 0) std::cout << "Total failures: " << fail_count << "\n";
     EXPECT_EQ(fail_count, 0) << "Some deleted keys are still visible";
   }
+}
+
+namespace {
+// 保留输入的版本和删除标记，单独验证 TwoMergeIterator 的归并行为。
+auto merge_input(std::vector<SearchItem> items) {
+  return std::make_shared<HeapIterator>(std::move(items), 0, false, true);
+}
+} // namespace
+
+TEST(TwoMergeTest, PriorityVisibilityAndRepeatedKeys) {
+  auto a = merge_input({{"a", "new", 0, 0, 5}, {"a", "old", 0, 0, 2},
+                        {"c", "", 0, 0, 4}, {"e", "E", 0, 0, 1}});
+  auto b = merge_input({{"a", "shadowed", 0, 0, 3}, {"a", "older", 0, 0, 1},
+                        {"b", "future", 0, 0, 9}, {"b", "B", 0, 0, 2},
+                        {"c", "deleted", 0, 0, 1}, {"d", "D", 0, 0, 3}});
+  TwoMergeIterator it(a, b, 5);
+  const std::vector<BaseIterator::value_type> expected{
+      {"a", "new"}, {"b", "B"}, {"c", ""}, {"d", "D"}, {"e", "E"}};
+  for (const auto &kv : expected) {
+    ASSERT_TRUE(it.is_valid());
+    EXPECT_EQ(*it, kv);
+    EXPECT_EQ(it->second, kv.second);
+    EXPECT_EQ(it.operator->(), it.operator->());
+    ++it;
+  }
+  EXPECT_TRUE(it.is_end());
+}
+
+TEST(TwoMergeTest, PositionsAndEmptyInputs) {
+  auto make_iter = [] {
+    return TwoMergeIterator(merge_input({{"a", "A", 0, 0, 1}}),
+                            merge_input({{"b", "B", 0, 0, 2}}), 0);
+  };
+  auto left = make_iter();
+  auto right = make_iter();
+  EXPECT_EQ(left, right);
+  ++left;
+  EXPECT_NE(left, right);
+  ++right;
+  EXPECT_EQ(left, right);
+  ++left;
+  TwoMergeIterator end;
+  EXPECT_EQ(left, end);
+  EXPECT_THROW(*end, std::runtime_error);
+  EXPECT_THROW(end.operator->(), std::runtime_error);
+  ++end;
+  EXPECT_FALSE(end.is_valid());
+  TwoMergeIterator one(nullptr, merge_input({{"x", "X", 0, 0, 1}}), 0);
+  EXPECT_EQ(one->first, "x");
+  ++one;
+  EXPECT_EQ(one, end);
+  TwoMergeIterator hidden(merge_input({{"z", "Z", 0, 0, 9}}), nullptr, 3);
+  EXPECT_EQ(hidden, end);
+}
+
+TEST_F(CompactTest, TwoMergeAllVersionsAcrossSsts) {
+  SSTBuilder first(64, false), second(64, false);
+  first.add("a", "A4", 4);
+  first.add("a", "A2", 2);
+  second.add("c", "C", 1);
+  std::vector<std::shared_ptr<SST>> files{
+      first.build(1, test_dir + "/first", nullptr),
+      second.build(2, test_dir + "/second", nullptr)};
+  auto a = merge_input({{"a", "future", 0, 0, 9}, {"a", "", 0, 0, 5},
+                        {"a", "A3", 0, 0, 3}, {"b", "B", 0, 0, 6}});
+  auto b = std::make_shared<ConcactIterator>(files, 0, true);
+  TwoMergeIterator it(a, b, 6, true);
+  for (auto id : {5, 4, 3, 2, 6, 1}) {
+    ASSERT_TRUE(it.is_valid());
+    EXPECT_EQ(it.get_tranc_id(), id);
+    EXPECT_EQ(it->first, id == 1 ? "c" : id == 6 ? "b" : "a");
+    if (id == 5) {
+      EXPECT_TRUE(it->second.empty());
+    }
+    ++it;
+  }
+  EXPECT_TRUE(it.is_end());
 }
 
 int main(int argc, char **argv) {

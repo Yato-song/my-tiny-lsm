@@ -1,9 +1,27 @@
 #include "lsm/two_merge_iterator.h"
 
+#include <stdexcept>
+#include <utility>
+
 namespace tiny_lsm {
+namespace {
+// 辅助函数，用于判断一个迭代器是否还有数据可遍历，无数据可遍历返回true
+bool exhausted(const std::shared_ptr<BaseIterator> &it) {
+  return !it || it->is_end();
+}
+
+bool same_position(const std::shared_ptr<BaseIterator> &lhs,
+                   const std::shared_ptr<BaseIterator> &rhs) {
+  if (exhausted(lhs) || exhausted(rhs)) {
+    return exhausted(lhs) && exhausted(rhs);
+  }
+  return *lhs == *rhs;
+}
+} // namespace
 
 TwoMergeIterator::TwoMergeIterator() {}
 
+// it_a应该传入level较小的迭代器，it_b应该传入level较大的迭代器
 TwoMergeIterator::TwoMergeIterator(std::shared_ptr<BaseIterator> it_a,
                                    std::shared_ptr<BaseIterator> it_b,
                                    uint64_t max_tranc_id,
@@ -16,11 +34,12 @@ TwoMergeIterator::TwoMergeIterator(std::shared_ptr<BaseIterator> it_a,
   choose_a = choose_it_a(); // 决定使用哪个迭代器
 }
 
+// 判断当前解引用应该使用哪个迭代器，使用it_a，返回true，否则false
 bool TwoMergeIterator::choose_it_a() {
-  if (it_a->is_end()) {
+  if (exhausted(it_a)) {
     return false;
   }
-  if (it_b->is_end()) {
+  if (exhausted(it_b)) {
     return true;
   }
   auto key_a = (**it_a).first;
@@ -32,39 +51,57 @@ bool TwoMergeIterator::choose_it_a() {
   // that block entries remain in descending-tranc_id order, which is what
   // Block::adjust_idx_by_tranc_id expects.
   if (keep_all_versions_) {
-    return it_a->get_tranc_id() > it_b->get_tranc_id();
+    return it_a->get_tranc_id() >= it_b->get_tranc_id();
   }
   // Normal query mode: prefer it_a (newer, from memtable / higher level).
   return true;
 }
 
+// 当两个迭代器的当前 Key 相同时，跳过低优先级迭代器 B 中该 Key 的所有记录，保留高优先级迭代器 A 中的记录
 void TwoMergeIterator::skip_it_b() {
-  if (keep_all_versions_) {
+  if (keep_all_versions_ || exhausted(it_a) || exhausted(it_b)) {
     return;
   }
-  if (!it_a->is_end() && !it_b->is_end() && (**it_a).first == (**it_b).first) {
-    ++(*it_b);
+  // 普通模式下 A 覆盖 B 的同名记录，包括删除标记。
+  const auto key = (**it_a).first;
+  if ((**it_b).first != key) {
+    return;
   }
+  do {
+    ++(*it_b);
+  } while (!exhausted(it_b) && (**it_b).first == key);
+  // B 前进后，新 key 的第一个版本也可能不可见。
+  skip_by_tranc_id();
 }
 
 void TwoMergeIterator::skip_by_tranc_id() {
   if (max_tranc_id_ == 0) {
     return;
   }
-  while (it_a->get_tranc_id() > max_tranc_id_) {
-    ++(*it_a);
-  }
-  while (it_b->get_tranc_id() > max_tranc_id_) {
-    ++(*it_b);
+  for (const auto &it : {it_a, it_b}) {
+    while (!exhausted(it) && it->get_tranc_id() > max_tranc_id_) {
+      ++(*it);
+    }
   }
 }
 
 BaseIterator &TwoMergeIterator::operator++() {
-  if (choose_a) {
-    ++(*it_a);
-  } else {
-    ++(*it_b);
+  if (is_end()) {
+    return *this;
   }
+
+  current.reset();
+  const auto &selected = choose_a ? it_a : it_b;
+  if (keep_all_versions_) {
+    ++(*selected);
+  } else {
+    // 输入可能保留了多个版本，普通模式每个 key 只输出一次。
+    const auto key = (**selected).first;
+    do {
+      ++(*selected);
+    } while (!exhausted(selected) && (**selected).first == key);
+  }
+
   // 先跳过不可见的事务
   skip_by_tranc_id();
   skip_it_b();              // 跳过重复的 key
@@ -73,18 +110,15 @@ BaseIterator &TwoMergeIterator::operator++() {
 }
 
 bool TwoMergeIterator::operator==(const BaseIterator &other) const {
-  if (other.get_type() != IteratorType::TwoMergeIterator) {
+  const auto *rhs = dynamic_cast<const TwoMergeIterator *>(&other);
+  if (!rhs) {
     return false;
   }
-  auto other2 = dynamic_cast<const TwoMergeIterator &>(other);
-  if (this->is_end() && other2.is_end()) {
-    return true;
+  if (is_end() || rhs->is_end()) {
+    return is_end() && rhs->is_end();
   }
-  if (this->is_end() || other2.is_end()) {
-    return false;
-  }
-  return it_a == other2.it_a && it_b == other2.it_b &&
-         choose_a == other2.choose_a;
+  return choose_a == rhs->choose_a && same_position(it_a, rhs->it_a) &&
+         same_position(it_b, rhs->it_b);
 }
 
 bool TwoMergeIterator::operator!=(const BaseIterator &other) const {
@@ -92,11 +126,10 @@ bool TwoMergeIterator::operator!=(const BaseIterator &other) const {
 }
 
 BaseIterator::value_type TwoMergeIterator::operator*() const {
-  if (choose_a) {
-    return **it_a;
-  } else {
-    return **it_b;
+  if (!is_valid()) {
+    throw std::runtime_error("Cannot dereference an invalid TwoMergeIterator");
   }
+  return choose_a ? **it_a : **it_b;
 }
 
 IteratorType TwoMergeIterator::get_type() const {
@@ -116,29 +149,12 @@ uint64_t TwoMergeIterator::get_tranc_id() const {
 }
 
 bool TwoMergeIterator::is_end() const {
-  if (it_a == nullptr && it_b == nullptr) {
-    return true;
-  }
-  if (it_a == nullptr) {
-    return it_b->is_end();
-  }
-  if (it_b == nullptr) {
-    return it_a->is_end();
-  }
-  return it_a->is_end() && it_b->is_end();
+  return exhausted(it_a) && exhausted(it_b);
 }
 
 bool TwoMergeIterator::is_valid() const {
-  if (it_a == nullptr && it_b == nullptr) {
-    return false;
-  }
-  if (it_a == nullptr) {
-    return it_b->is_valid();
-  }
-  if (it_b == nullptr) {
-    return it_a->is_valid();
-  }
-  return it_a->is_valid() || it_b->is_valid();
+  const auto &selected = choose_a ? it_a : it_b;
+  return selected && selected->is_valid();
 }
 
 TwoMergeIterator::pointer TwoMergeIterator::operator->() const {
@@ -147,10 +163,8 @@ TwoMergeIterator::pointer TwoMergeIterator::operator->() const {
 }
 
 void TwoMergeIterator::update_current() const {
-  if (choose_a) {
-    current = std::make_shared<value_type>(**it_a);
-  } else {
-    current = std::make_shared<value_type>(**it_b);
+  if (!current) {
+    current = std::make_shared<value_type>(**this);
   }
 }
 } // namespace tiny_lsm
