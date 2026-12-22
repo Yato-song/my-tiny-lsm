@@ -59,6 +59,52 @@ static void write_filler_keys(LSMEngine &eng, TranManager &mgr, int count,
   }
 }
 
+TEST_F(CompactTest, RecursiveCompactionReplacesOldFiles) {
+  const int ratio = TomlConfig::getInstance().getLsmSstLevelRatio();
+  ASSERT_GT(ratio, 0);
+  auto key_for = [](size_t id) {
+    std::ostringstream key;
+    key << "key" << std::setw(10) << std::setfill('0') << id;
+    return key.str();
+  };
+  std::vector<std::string> old_paths;
+  {
+    // 预先写满 L0 和 L1，保证下一次 flush 需要先合并 L1 和 L2。
+    LSMEngine seed(test_dir);
+    for (int level : {0, 1}) {
+      for (int i = 0; i < ratio; ++i) {
+        const auto id = seed.next_sst_id++;
+        auto path = seed.get_sst_path(id, level);
+        SSTBuilder builder(64, false);
+        builder.add(key_for(id), "value", id);
+        builder.build(id, path, seed.block_cache);
+        old_paths.push_back(path);
+      }
+    }
+  }
+  {
+    LSMEngine engine(test_dir);
+    engine.put("latest", "new", 100);
+    engine.flush();
+    ASSERT_EQ(engine.cur_max_level, 2u);
+    for (auto level : {0, 1, 2}) {
+      EXPECT_FALSE(engine.level_sst_ids.at(level).empty());
+    }
+    for (const auto &path : old_paths) {
+      EXPECT_FALSE(std::filesystem::exists(path));
+    }
+  }
+  LSMEngine reopened(test_dir);
+  EXPECT_EQ(reopened.cur_max_level, 2u);
+  ASSERT_TRUE(reopened.get("latest", 0).has_value());
+  for (int id = 1; id <= 2 * ratio; ++id) {
+    auto key = key_for(id);
+    auto result = reopened.get(key, 0);
+    ASSERT_TRUE(result.has_value()) << key;
+    EXPECT_EQ(result->second, id);
+  }
+}
+
 TEST_F(CompactTest, Persistence) {
   std::unordered_map<std::string, std::string> kvs;
   int num = 100000;

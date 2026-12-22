@@ -260,6 +260,8 @@ SstIterator::merge_sst_iterator(std::vector<SstIterator> iter_vec,
       ++iter;
     }
   }
-  return std::make_pair(it_begin, HeapIterator());
+  // 直接填充堆后，首次解引用前需要同步堆顶的 KV 缓存。
+  it_begin.update_current();
+  return std::make_pair(std::move(it_begin), HeapIterator());
 }
 } // namespace tiny_lsm

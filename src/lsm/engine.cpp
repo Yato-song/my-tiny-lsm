@@ -353,6 +353,50 @@ void LSMEngine::full_compact(size_t src_level) {
   // ? 3. 删除旧 SST 文件并从 ssts/level_sst_ids 中移除记录
   // ? 4. 将新的 SST 加入 level_sst_ids[src_level+1] 并排序
   // ? 5. 更新 cur_max_level
+  // flush() 已持有 ssts_mtx 写锁，递归时沿用这把锁。
+  auto src = level_sst_ids.find(src_level);
+  if (src == level_sst_ids.end() || src->second.empty()) {
+    return;
+  }
+
+  const auto ratio = TomlConfig::getInstance().getLsmSstLevelRatio();
+  if (ratio <= 0) {
+    throw std::invalid_argument("LSM_SST_LEVEL_RATIO must be positive");
+  }
+  const size_t dst_level = src_level + 1;
+  auto &dst = level_sst_ids[dst_level];
+  if (dst.size() >= static_cast<size_t>(ratio)) {
+    full_compact(dst_level);
+  }
+
+  // 递归可能已经将目标层移到更深层，必须在递归返回后再取 ID。
+  std::vector<size_t> src_ids(src->second.begin(), src->second.end());
+  std::vector<size_t> dst_ids(dst.begin(), dst.end());
+  auto outputs = src_level == 0
+                     ? full_l0_l1_compact(src_ids, dst_ids)
+                     : full_common_compact(src_ids, dst_ids, dst_level);
+
+  // 新文件全部生成后再替换两层索引，最后回收旧文件。
+  std::deque<size_t> new_ids;
+  for (const auto &sst : outputs) {
+    new_ids.push_back(sst->get_sst_id());
+  }
+  std::sort(new_ids.begin(), new_ids.end());
+  for (const auto &sst : outputs) {
+    ssts.emplace(sst->get_sst_id(), sst);
+  }
+  src->second.clear();
+  dst.swap(new_ids);
+  cur_max_level = std::max(cur_max_level, dst_level);
+
+  auto remove_old = [&](const std::vector<size_t> &ids) {
+    for (auto id : ids) {
+      ssts.at(id)->del_sst();
+      ssts.erase(id);
+    }
+  };
+  remove_old(src_ids);
+  remove_old(dst_ids);
 }
 
 std::vector<std::shared_ptr<SST>>
@@ -362,7 +406,30 @@ LSMEngine::full_l0_l1_compact(std::vector<size_t> &l0_ids,
   // ? L0 各 SST 的 key 有重叠, 需要先通过 SstIterator::merge_sst_iterator 合并
   // ? 再用 TwoMergeIterator 与 L1 的 ConcactIterator 合并
   // ? 最后调用 gen_sst_from_iter 生成新的 SST 文件 (目标大小 = PerMemSizeLimit * SstLevelRatio)
-  return {};
+
+  // Compact 不限制事务可见范围，各级迭代器都要保留历史版本和删除标记。
+  constexpr uint64_t tranc_id = 0;
+  constexpr bool keep_all_versions = true;
+  std::vector<SstIterator> l0_iters;
+  l0_iters.reserve(l0_ids.size());
+  for (auto id : l0_ids) {
+    l0_iters.push_back(ssts.at(id)->begin(tranc_id, keep_all_versions));
+  }
+  auto l0_range = SstIterator::merge_sst_iterator(
+      std::move(l0_iters), tranc_id, keep_all_versions);
+  auto l0_iter = std::make_shared<HeapIterator>(std::move(l0_range.first));
+
+  // L1 的 SST 已按 key 范围排好序，直接串联。
+  std::vector<std::shared_ptr<SST>> l1_ssts;
+  l1_ssts.reserve(l1_ids.size());
+  for (auto id : l1_ids) {
+    l1_ssts.push_back(ssts.at(id));
+  }
+  auto l1_iter = std::make_shared<ConcactIterator>(
+      std::move(l1_ssts), tranc_id, keep_all_versions);
+
+  TwoMergeIterator merged(l0_iter, l1_iter, tranc_id, keep_all_versions);
+  return gen_sst_from_iter(merged, get_sst_size(1), 1);
 }
 
 std::vector<std::shared_ptr<SST>>
@@ -371,9 +438,25 @@ LSMEngine::full_common_compact(std::vector<size_t> &lx_ids,
   // TODO: Lab 4.5 负责完成其他相邻 level 的 full compact
   // ? Lx 和 Ly 都是有序不重叠的 SST, 直接用 ConcactIterator 遍历
   // ? 通过 TwoMergeIterator 合并后调用 gen_sst_from_iter
-  return {};
+  constexpr uint64_t tranc_id = 0;
+  constexpr bool keep_all_versions = true;
+  auto make_level_iter = [&](const std::vector<size_t> &ids) {
+    std::vector<std::shared_ptr<SST>> level_ssts;
+    level_ssts.reserve(ids.size());
+    for (auto id : ids) {
+      level_ssts.push_back(ssts.at(id));
+    }
+    return std::make_shared<ConcactIterator>(
+        std::move(level_ssts), tranc_id, keep_all_versions);
+  };
+
+  auto lx_iter = make_level_iter(lx_ids);
+  auto ly_iter = make_level_iter(ly_ids);
+  TwoMergeIterator merged(lx_iter, ly_iter, tranc_id, keep_all_versions);
+  return gen_sst_from_iter(merged, get_sst_size(level_y), level_y);
 }
 
+// 从一个有序数据迭代器中生成SST。该函数必须在持锁条件下被调用
 std::vector<std::shared_ptr<SST>>
 LSMEngine::gen_sst_from_iter(BaseIterator &iter, size_t target_sst_size,
                              size_t target_level) {
@@ -383,7 +466,31 @@ LSMEngine::gen_sst_from_iter(BaseIterator &iter, size_t target_sst_size,
   // ?   调用 builder.build() 生成 SST 并重置 builder
   // ? 迭代结束后若 builder 非空则再次 build
   // ? 注意: WiscKey 模式下需使用带 vlog 参数的 SSTBuilder 构造函数
-  return {};
+  std::vector<std::shared_ptr<SST>> res;
+  const auto block_size = TomlConfig::getInstance().getLsmBlockSize();
+
+  // 每轮构建一张非空 SST，最后一张即使未达到目标容量也要写盘。
+  while (!iter.is_end()) {
+    SSTBuilder builder(block_size, true);
+    std::optional<std::string> last_key;
+    while (!iter.is_end()) {
+      auto [key, value] = *iter;
+      if (last_key && builder.estimated_size() >= target_sst_size &&
+          key != *last_key) {
+        // 保留当前位置，下一张 SST 从这个新 key 开始。
+        break;
+      }
+      builder.add(key, value, iter.get_tranc_id());
+      last_key = std::move(key);
+      ++iter;
+    }
+
+    const auto sst_id = next_sst_id++;
+    const auto path = get_sst_path(sst_id, target_level);
+    res.push_back(builder.build(sst_id, path, block_cache));
+  }
+
+  return res;
 }
 
 size_t LSMEngine::get_sst_size(size_t level) {

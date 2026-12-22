@@ -22,8 +22,8 @@ class LSMEngine : public std::enable_shared_from_this<LSMEngine> {
 public:
   std::string data_dir;
   MemTable memtable;
-  std::map<size_t, std::deque<size_t>> level_sst_ids;
-  std::unordered_map<size_t, std::shared_ptr<SST>> ssts;
+  std::map<size_t, std::deque<size_t>> level_sst_ids; // level-sst_ids
+  std::unordered_map<size_t, std::shared_ptr<SST>> ssts; // sst_id-sst
   std::shared_mutex ssts_mtx;
   std::shared_ptr<BlockCache> block_cache;
   std::shared_ptr<VLog> vlog_;
