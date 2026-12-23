@@ -535,12 +535,12 @@ TEST_F(CompactTest, TwoMergeAllVersionsAcrossSsts) {
 
 TEST_F(CompactTest, LevelIteratorEmptyAndDeleted) {
   auto eng = std::make_shared<LSMEngine>(test_dir);
-  EXPECT_TRUE(Level_Iterator(eng, 0).is_end());
+  EXPECT_EQ(eng->begin(0), eng->end());
   eng->put("a", "old", 1);
   eng->flush();
   eng->remove("a", 2);
-  Level_Iterator it(eng, 0);
-  EXPECT_TRUE(it == Level_Iterator{});
+  auto it = eng->begin(0);
+  EXPECT_EQ(it, eng->end());
   EXPECT_THROW(*it, std::runtime_error);
   EXPECT_THROW(it.operator->(), std::runtime_error);
 }
@@ -566,7 +566,7 @@ TEST_F(CompactTest, LevelIteratorMergeAndSnapshot) {
   using Rows = std::vector<BaseIterator::value_type>;
   auto scan = [&](uint64_t snapshot) {
     Rows rows;
-    for (Level_Iterator it(eng, snapshot); it.is_valid(); ++it) {
+    for (auto it = eng->begin(snapshot); it != eng->end(); ++it) {
       EXPECT_EQ(it->first, (*it).first);
       rows.push_back(*it);
     }
@@ -576,6 +576,67 @@ TEST_F(CompactTest, LevelIteratorMergeAndSnapshot) {
   EXPECT_EQ(scan(ratio + 1),
             (Rows{{"b", "old"}, {"c", "old"}, {"d", "disk"}}));
   EXPECT_EQ(scan(ratio), (Rows{{"a", "old"}, {"d", "disk"}}));
+}
+
+TEST_F(CompactTest, PredicateEqualVersionPriority) {
+  auto eng = std::make_shared<LSMEngine>(test_dir);
+  auto all = [](const std::string &) { return 0; };
+  eng->put("k", "old", 0);
+  eng->flush();
+  eng->put("k", "new", 0);
+  eng->flush();
+  auto disk = eng->lsm_iters_monotony_predicate(0, all);
+  ASSERT_TRUE(disk);
+  EXPECT_EQ(disk->first->second, "new");
+  ++disk->first;
+  EXPECT_EQ(disk->first, disk->second);
+  eng->remove("k", 0);
+  EXPECT_FALSE(eng->lsm_iters_monotony_predicate(0, all));
+}
+
+TEST_F(CompactTest, PredicateSnapshotAndTombstones) {
+  auto eng = std::make_shared<LSMEngine>(test_dir);
+  auto range = [](const std::string &key) {
+    return key < "b" ? 1 : key >= "g" ? -1 : 0;
+  };
+  EXPECT_FALSE(eng->lsm_iters_monotony_predicate(0, range));
+  for (const auto *key : {"a", "b", "c", "d", "e", "f", "g"}) {
+    eng->put(key, "old", 10);
+  }
+  eng->flush();
+  eng->remove("b", 20);
+  eng->put("c", "disk", 30);
+  eng->put("e", "disk", 25);
+  eng->flush();
+  eng->put("c", "late-write", 15);
+  eng->remove("d", 22);
+  eng->put("e", "mem", 35);
+  eng->remove("e", 40);
+  eng->remove("f", 45);
+
+  using Rows = std::vector<BaseIterator::value_type>;
+  auto scan = [&](uint64_t snapshot) {
+    Rows rows;
+    auto result = eng->lsm_iters_monotony_predicate(snapshot, range);
+    if (result) {
+      const BaseIterator &end = result->second;
+      for (auto &it = result->first; it != end; ++it) {
+        rows.push_back(*it);
+      }
+    }
+    return rows;
+  };
+  EXPECT_FALSE(eng->lsm_iters_monotony_predicate(9, range));
+  EXPECT_EQ(scan(15), (Rows{{"b", "old"}, {"c", "late-write"}, {"d", "old"},
+                            {"e", "old"}, {"f", "old"}}));
+  EXPECT_EQ(scan(30), (Rows{{"c", "disk"}, {"e", "disk"}, {"f", "old"}}));
+  EXPECT_EQ(scan(35), (Rows{{"c", "disk"}, {"e", "mem"}, {"f", "old"}}));
+  EXPECT_EQ(scan(0), (Rows{{"c", "disk"}}));
+  eng->remove("c", 50);
+  EXPECT_FALSE(eng->lsm_iters_monotony_predicate(0, range));
+  eng->flush();
+  EXPECT_FALSE(eng->lsm_iters_monotony_predicate(0, range));
+  EXPECT_EQ(scan(35), (Rows{{"c", "disk"}, {"e", "mem"}, {"f", "old"}}));
 }
 
 int main(int argc, char **argv) {

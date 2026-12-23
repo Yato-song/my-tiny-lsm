@@ -68,7 +68,8 @@ public:
 
   std::optional<std::pair<HeapIterator, HeapIterator>>
   iters_monotony_predicate(uint64_t tranc_id,
-                           std::function<int(const std::string &)> predicate);
+                           std::function<int(const std::string &)> predicate,
+                           bool keep_all_versions = false);
 
   HeapIterator end();
 

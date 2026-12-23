@@ -3,6 +3,7 @@
 #include "memtable/memtable.h"
 #include "sst/sst.h"
 #include "compact.h"
+#include "level_iterator.h"
 #include "transaction.h"
 #include "two_merge_iterator.h"
 #include "vlog/vlog.h"
@@ -15,8 +16,6 @@
 #include <vector>
 
 namespace tiny_lsm {
-
-class Level_Iterator;
 
 class LSMEngine : public std::enable_shared_from_this<LSMEngine> {
 public:

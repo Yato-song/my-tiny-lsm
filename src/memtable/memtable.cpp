@@ -372,11 +372,8 @@ HeapIterator MemTable::iters_preffix(const std::string &preffix,
 
 std::optional<std::pair<HeapIterator, HeapIterator>>
 MemTable::iters_monotony_predicate(
-    uint64_t tranc_id, std::function<int(const std::string &)> predicate) {
-  // TODO: Lab2.3 MemTable 的谓词查询迭代器起始范围
-  // ? 加读锁, 对所有表调用 iters_monotony_predicate 获取结果
-  // ? 过滤事务可见性, 同 key 只保留最新版本
-  // ? 若结果为空返回 nullopt; 否则返回 make_pair(HeapIterator(item_vec, tranc_id, true), HeapIterator{})
+    uint64_t tranc_id, std::function<int(const std::string &)> predicate,
+    bool keep_all_versions) {
   std::shared_lock<std::shared_mutex> lock1(cur_mtx);
   std::shared_lock<std::shared_mutex> lock2(frozen_mtx);
   std::vector<SearchItem> item_vec;                     
@@ -403,7 +400,9 @@ MemTable::iters_monotony_predicate(
     }
   }
   
-  HeapIterator begin(std::move(item_vec), tranc_id);
+  // 引擎归并需要真实版本号和墓碑，单独查询 MemTable 时仍只返回有效值。
+  HeapIterator begin(std::move(item_vec), tranc_id, !keep_all_versions,
+                     keep_all_versions);
   if (begin.is_end()) {
       return std::nullopt;
   }

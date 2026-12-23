@@ -327,26 +327,47 @@ std::string LSMEngine::get_sst_path(size_t sst_id, size_t target_level) {
 std::optional<std::pair<TwoMergeIterator, TwoMergeIterator>>
 LSMEngine::lsm_iters_monotony_predicate(
     uint64_t tranc_id, std::function<int(const std::string &)> predicate) {
-  // TODO: Lab 4.7 谓词查询
-  // ? 1. 从 memtable 查询: memtable.iters_monotony_predicate(tranc_id, predicate)
-  // ? 2. 遍历所有 SST, 对每个 SST 调用 sst_iters_monotony_predicate
-  // ?    将所有结果合并到 item_vec (注意过滤事务可见性和相同 key 只保留最新版本)
-  // ? 3. 构造 TwoMergeIterator 合并 memtable 结果和 sst 结果
-  // ? 4. 若均为空返回 nullopt
-  return std::nullopt;
+  // 在同一把读锁下收集内存和磁盘记录，防止查询期间刷盘或压缩改变来源。
+  std::shared_lock lock(ssts_mtx);
+  auto mem = memtable.iters_monotony_predicate(tranc_id, predicate,
+                                                /*keep_all_versions=*/true);
+  std::vector<SearchItem> items;
+  int priority = 0;
+  for (const auto &[level, ids] : level_sst_ids) {
+    for (auto id : ids) {
+      auto range = sst_iters_monotony_predicate(ssts.at(id), tranc_id, predicate);
+      if (range) {
+        // 块迭代器已跳过不可见版本。相同版本按层级、L0 文件从新到旧排序。
+        const BaseIterator &end = range->second;
+        for (auto &it = range->first; it != end; ++it) {
+          items.emplace_back(it.key(), it.value(), priority, level,
+                             it.get_cur_tranc_id());
+        }
+      }
+      ++priority;
+    }
+  }
+  lock.unlock();
+
+  // 两路都保留删除标记，直到选出同 key 的最新可见版本。
+  auto memory = mem ? std::make_shared<HeapIterator>(std::move(mem->first))
+                    : nullptr;
+  auto disk = std::make_shared<HeapIterator>(std::move(items), tranc_id,
+                                             /*skip_delete=*/false,
+                                             /*keep_all_versions=*/true);
+  TwoMergeIterator begin(std::move(memory), std::move(disk), tranc_id,
+                         TwoMergeIterator::Mode::LatestVisible);
+  if (begin.is_end()) {
+    return std::nullopt;
+  }
+  return std::make_pair(std::move(begin), TwoMergeIterator{});
 }
 
 Level_Iterator LSMEngine::begin(uint64_t tranc_id) {
-  // TODO: Lab 4.7
-  // ? 返回 Level_Iterator(shared_from_this(), tranc_id)
-  throw std::runtime_error("Not implemented");
+  return Level_Iterator(shared_from_this(), tranc_id);
 }
 
-Level_Iterator LSMEngine::end() {
-  // TODO: Lab 4.7
-  // ? 返回空的 Level_Iterator{}
-  throw std::runtime_error("Not implemented");
-}
+Level_Iterator LSMEngine::end() { return Level_Iterator{}; }
 
 void LSMEngine::full_compact(size_t src_level) {
   // TODO: Lab 4.5 负责完成整个 full compact

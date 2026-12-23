@@ -26,8 +26,18 @@ TwoMergeIterator::TwoMergeIterator(std::shared_ptr<BaseIterator> it_a,
                                    std::shared_ptr<BaseIterator> it_b,
                                    uint64_t max_tranc_id,
                                    bool keep_all_versions)
+    : TwoMergeIterator(std::move(it_a), std::move(it_b), max_tranc_id,
+                       keep_all_versions ? Mode::AllVersions : Mode::PreferA) {}
+
+TwoMergeIterator::TwoMergeIterator(std::shared_ptr<BaseIterator> it_a,
+                                   std::shared_ptr<BaseIterator> it_b,
+                                   uint64_t max_tranc_id, Mode mode)
     : it_a(std::move(it_a)), it_b(std::move(it_b)),
-      max_tranc_id_(max_tranc_id), keep_all_versions_(keep_all_versions) {
+      max_tranc_id_(max_tranc_id), mode_(mode) {
+  if (mode_ == Mode::LatestVisible) {
+    seek_visible();
+    return;
+  }
   // 先跳过不可见的事务
   skip_by_tranc_id();
   skip_it_b();              // 跳过与 it_a 重复的 key
@@ -47,10 +57,8 @@ bool TwoMergeIterator::choose_it_a() {
   if (key_a != key_b) {
     return key_a < key_b; // 比较 key
   }
-  // Same key: in keep_all_versions mode emit the larger tranc_id first so
-  // that block entries remain in descending-tranc_id order, which is what
-  // Block::adjust_idx_by_tranc_id expects.
-  if (keep_all_versions_) {
+  // 版本相同时优先 A，范围查询中 A 是 MemTable。
+  if (mode_ != Mode::PreferA) {
     return it_a->get_tranc_id() >= it_b->get_tranc_id();
   }
   // Normal query mode: prefer it_a (newer, from memtable / higher level).
@@ -59,7 +67,7 @@ bool TwoMergeIterator::choose_it_a() {
 
 // 当两个迭代器的当前 Key 相同时，跳过低优先级迭代器 B 中该 Key 的所有记录，保留高优先级迭代器 A 中的记录
 void TwoMergeIterator::skip_it_b() {
-  if (keep_all_versions_ || exhausted(it_a) || exhausted(it_b)) {
+  if (mode_ != Mode::PreferA || exhausted(it_a) || exhausted(it_b)) {
     return;
   }
   // 普通模式下 A 覆盖 B 的同名记录，包括删除标记。
@@ -85,6 +93,31 @@ void TwoMergeIterator::skip_by_tranc_id() {
   }
 }
 
+// 两路都要推进，避免返回同一个 key 的旧版本。
+void TwoMergeIterator::skip_key(const std::string &key) {
+  for (const auto &it : {it_a, it_b}) {
+    while (!exhausted(it) && (**it).first == key) {
+      ++(*it);
+    }
+  }
+}
+
+// 先确定快照中最新的版本，再处理删除。墓碑必须遮蔽另一侧的旧值。
+void TwoMergeIterator::seek_visible() {
+  for (;;) {
+    skip_by_tranc_id();
+    if (is_end()) {
+      return;
+    }
+    choose_a = choose_it_a();
+    const auto kv = **(choose_a ? it_a : it_b);
+    if (!kv.second.empty()) {
+      return;
+    }
+    skip_key(kv.first);
+  }
+}
+
 BaseIterator &TwoMergeIterator::operator++() {
   if (is_end()) {
     return *this;
@@ -92,7 +125,12 @@ BaseIterator &TwoMergeIterator::operator++() {
 
   current.reset();
   const auto &selected = choose_a ? it_a : it_b;
-  if (keep_all_versions_) {
+  if (mode_ == Mode::LatestVisible) {
+    skip_key((**selected).first);
+    seek_visible();
+    return *this;
+  }
+  if (mode_ == Mode::AllVersions) {
     ++(*selected);
   } else {
     // 输入可能保留了多个版本，普通模式每个 key 只输出一次。
@@ -137,7 +175,7 @@ IteratorType TwoMergeIterator::get_type() const {
 }
 
 uint64_t TwoMergeIterator::get_tranc_id() const {
-  if (keep_all_versions_) {
+  if (mode_ != Mode::PreferA) {
     if (choose_a && it_a && !it_a->is_end()) {
       return it_a->get_tranc_id();
     }
