@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+#include <vector>
 
 namespace tiny_lsm {
 class LSMEngine;
@@ -26,14 +27,11 @@ public:
 private:
   std::shared_ptr<LSMEngine> engine_;
   std::vector<std::shared_ptr<BaseIterator>> iter_vec;
-  size_t cur_idx_;
-  uint64_t max_tranc_id_;
+  uint64_t max_tranc_id_ = 0;
   mutable std::optional<value_type> cached_value; // 缓存当前值
   std::shared_lock<std::shared_mutex> rlock_;
 
-private:
-  void update_current() const;
-  std::pair<size_t, std::string> get_min_key_idx() const;
+  void seek_visible();
   void skip_key(const std::string &key);
 };
 } // namespace tiny_lsm

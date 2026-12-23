@@ -2,156 +2,96 @@
 #include "lsm/engine.h"
 #include "sst/concact_iterator.h"
 #include "sst/sst.h"
-#include <memory>
-#include <shared_mutex>
-#include <string>
+#include <stdexcept>
+#include <utility>
 
-// TODO: 需要进行单元测试
 namespace tiny_lsm {
 Level_Iterator::Level_Iterator(std::shared_ptr<LSMEngine> engine,
                                uint64_t max_tranc_id)
-    : engine_(engine), max_tranc_id_(max_tranc_id), rlock_(engine_->ssts_mtx) {
-  // 成员变量获取sst读锁
+    : engine_(std::move(engine)), max_tranc_id_(max_tranc_id),
+      rlock_(engine_->ssts_mtx) {
+  // 同 key 时先加入的来源优先。删除标记必须保留到跨层归并之后。
+  iter_vec.push_back(std::make_shared<HeapIterator>(
+      engine_->memtable.begin(max_tranc_id_, /*skip_delete=*/false)));
 
-  // 1. 获取内存部分迭代器
-  // TODO: 这里最好修改 memtable.begin 使其返回一个指针, 避免多余的内存拷贝
-  auto mem_iter = engine_->memtable.begin(max_tranc_id_);
-  std::shared_ptr<HeapIterator> mem_iter_ptr = std::make_shared<HeapIterator>();
-  *mem_iter_ptr = mem_iter;
-  iter_vec.push_back(mem_iter_ptr);
+  for (const auto &[level, ids] : engine_->level_sst_ids) {
+    if (level == 0) {
+      // L0 的 SST 范围可能重叠，按从新到旧的顺序分别参与归并。
+      for (auto id : ids) {
+        iter_vec.push_back(std::make_shared<SstIterator>(
+            engine_->ssts.at(id), max_tranc_id_));
+      }
+      continue;
+    }
 
-  // 2. 获取 L0 层的迭代器
-  std::vector<SearchItem> item_vec;
-  for (auto &sst_id : engine_->level_sst_ids[0]) {
-    auto sst = engine_->ssts[sst_id];
-    for (auto iter = sst->begin(max_tranc_id_);
-         iter.is_valid() && iter != sst->end(); ++iter) {
-      // 这里越新的sst的idx越大, 我们需要让新的sst优先在堆顶
-      // 让新的sst(拥有更大的idx)排序在前面, 反转符号就行了
-      if (max_tranc_id_ != 0 && iter.get_tranc_id() > max_tranc_id_) {
-        // 如果开启了事务, 比当前事务 id 更大的记录是不可见的
+    // 其他层内部有序且不重叠，每层只需要一路迭代器。
+    std::vector<std::shared_ptr<SST>> ssts;
+    ssts.reserve(ids.size());
+    for (auto id : ids) {
+      ssts.push_back(engine_->ssts.at(id));
+    }
+    iter_vec.push_back(std::make_shared<ConcactIterator>(
+        std::move(ssts), max_tranc_id_));
+  }
+  seek_visible();
+}
+
+// 从各子迭代器的当前位置选出全局最小的可见键值对，供构造函数和 operator++ 使用。
+// 1. 清空缓存，逐路比较有效子迭代器的当前 key。相同 key 保留先遇到的记录，
+//    因为 iter_vec 已按 MemTable、L0（从新到旧）、L1 及更高层的顺序排列。
+// 2. 若所有来源都已耗尽，缓存保持为空，表示遍历结束。若选中普通记录，
+//    则将其留在 cached_value 中返回，等调用方执行 ++ 时再推进。
+// 3. 若选中删除标记（空 value），调用 skip_key 跳过所有来源中的同名记录，
+//    避免低优先级的旧值重新出现，然后重复上述过程。
+void Level_Iterator::seek_visible() {
+  for (;;) {
+    cached_value.reset();
+    for (const auto &iter : iter_vec) {
+      if (!iter->is_valid()) {
         continue;
       }
-      item_vec.emplace_back(iter.key(), iter.value(), -sst_id, 0,
-                            iter.get_tranc_id());
-    }
-  }
-  std::shared_ptr<HeapIterator> l0_iter_ptr =
-      std::make_shared<HeapIterator>(item_vec, max_tranc_id);
-  iter_vec.push_back(l0_iter_ptr);
-
-  // 3. 获取其他层的迭代器
-  for (auto &[level, sst_id_list] : engine_->level_sst_ids) {
-    if (level == 0) {
-      continue;
-    }
-    std::vector<std::shared_ptr<SST>> ssts;
-    for (auto sst_id : sst_id_list) {
-      auto sst = engine_->ssts[sst_id];
-      ssts.push_back(sst);
-    }
-    std::shared_ptr<ConcactIterator> level_i_iter =
-      std::make_shared<ConcactIterator>(ssts, max_tranc_id);
-    iter_vec.push_back(level_i_iter);
-  }
-
-  while (!is_end()) {
-    auto [min_idx, _] = get_min_key_idx();
-    cur_idx_ = min_idx;
-    update_current();
-    auto cached_kv = *cached_value;
-    if (cached_kv.second.size() == 0) {
-      // 如果当前值为空, 说明当前key已经被删除了
-      // 需要跳过这个key
-      skip_key(cached_value->first);
-      continue;
-    } else {
-      // 找到一个合法的键值对, 跳出循环
-      break;
-    }
-  }
-}
-
-std::pair<size_t, std::string> Level_Iterator::get_min_key_idx() const {
-  size_t min_idx = 0;
-  std::string min_key = "";
-  for (size_t i = 0; i < iter_vec.size(); ++i) {
-    if (!iter_vec[i]->is_valid()) {
-      // 如果当前迭代器无效, 则跳过
-      continue;
-    } else if (min_key == "") {
-      // 第一次初始化
-      min_key = (**iter_vec[i]).first;
-      min_idx = i;
-    } else if ((**iter_vec[i]).first < (**iter_vec[min_idx]).first) {
-      // 更新最小key和索引
-      min_key = (**iter_vec[i]).first;
-      min_idx = i;
-    } else if ((**iter_vec[i]).first == min_key) {
-      // key相同时, 事务id大的排前面
-      if (max_tranc_id_ != 0) {
-        if ((*iter_vec[i]).get_tranc_id() >
-            (*iter_vec[min_idx]).get_tranc_id()) {
-          min_idx = i;
-        }
+      auto kv = **iter;
+      // 子迭代器已按快照过滤版本。严格小于保证同 key 时保留高优先级来源。
+      if (!cached_value || kv.first < cached_value->first) {
+        cached_value = std::move(kv);
       }
     }
+    // 所有迭代器都已失效 或者 找到了非空记录： 直接返回（记录在cached_value中保存）
+    if (!cached_value || !cached_value->second.empty()) {
+      return;
+    }
+
+    // 找到记录但已删除 所有迭代器都跳过这个key
+    skip_key(cached_value->first);
   }
-  return std::make_pair(min_idx, min_key);
 }
 
+// 跳过已返回或已被删除的全局最小 key，保证每个 key 最多输出一次。
+// 逐路检查当前记录，只要 key 仍相同就继续推进，以跳过同一路中的连续版本。
+// 各路均按 key 升序排列，因此遇到不同的 key 就停下，留给下一轮归并。
 void Level_Iterator::skip_key(const std::string &key) {
-  for (size_t i = 0; i < iter_vec.size(); ++i) {
-    while ((*iter_vec[i]).is_valid() && (**iter_vec[i]).first == key) {
-      // 如果找到当前key, 则跳过这个key
-      ++(*iter_vec[i]);
+  for (const auto &iter : iter_vec) {
+    while (iter->is_valid() && (**iter).first == key) {
+      ++(*iter);
     }
   }
-}
-
-void Level_Iterator::update_current() const {
-  if (!(*iter_vec[cur_idx_]).is_valid()) {
-    throw std::runtime_error("Level_Iterator is invalid");
-  }
-  // Ensure cached_value points to the correct value_type
-  auto cur_kv = *(*iter_vec[cur_idx_]);
-  cached_value = std::make_optional<value_type>(cur_kv.first, cur_kv.second);
 }
 
 BaseIterator &Level_Iterator::operator++() {
-  // 先跳过和当前 key 相同的部分
-  skip_key(cached_value->first);
-
-  // 重新选择key最小的迭代器
-  while (!is_end()) {
-    auto [min_idx, _] = get_min_key_idx();
-    cur_idx_ = min_idx;
-    update_current();
-    if (cached_value->second.size() == 0) {
-      // 如果当前值为空, 说明当前key已经被删除了
-      // 需要跳过这个key
-      skip_key(cached_value->first);
-      continue;
-    } else {
-      // 找到一个合法的键值对, 跳出循环
-      break;
-    }
+  if (is_valid()) {
+    skip_key(cached_value->first);
+    seek_visible();
   }
   return *this;
 }
 
 bool Level_Iterator::operator==(const BaseIterator &other) const {
-  if (other.get_type() != IteratorType::LevelIterator) {
-    return false;
+  const auto *rhs = dynamic_cast<const Level_Iterator *>(&other);
+  if (!rhs || is_end() || rhs->is_end()) {
+    return rhs && is_end() && rhs->is_end();
   }
-  if (other.is_valid() && is_valid()) {
-    return (*other).first == cached_value->first &&
-           (*other).second == cached_value->second;
-  }
-  if (!other.is_valid() && !is_valid()) {
-    return true;
-  }
-  return false;
+  return engine_ == rhs->engine_ && max_tranc_id_ == rhs->max_tranc_id_ &&
+         cached_value == rhs->cached_value;
 }
 
 bool Level_Iterator::operator!=(const BaseIterator &other) const {
@@ -159,10 +99,14 @@ bool Level_Iterator::operator!=(const BaseIterator &other) const {
 }
 
 BaseIterator::value_type Level_Iterator::operator*() const {
-  if (!cached_value.has_value()) {
+  return *operator->();
+}
+
+BaseIterator::pointer Level_Iterator::operator->() const {
+  if (is_end()) {
     throw std::runtime_error("Level_Iterator is invalid");
   }
-  return *cached_value;
+  return &*cached_value;
 }
 
 IteratorType Level_Iterator::get_type() const {
@@ -171,19 +115,7 @@ IteratorType Level_Iterator::get_type() const {
 
 uint64_t Level_Iterator::get_tranc_id() const { return max_tranc_id_; }
 
-bool Level_Iterator::is_end() const {
-  for (auto &iter : iter_vec) {
-    if ((*iter).is_valid()) {
-      return false;
-    }
-  }
-  return true;
-}
+bool Level_Iterator::is_end() const { return !cached_value; }
 
-bool Level_Iterator::is_valid() const { return !is_end(); }
-
-BaseIterator::pointer Level_Iterator::operator->() const {
-  update_current();
-  return &(*cached_value);
-}
+bool Level_Iterator::is_valid() const { return cached_value.has_value(); }
 } // namespace tiny_lsm

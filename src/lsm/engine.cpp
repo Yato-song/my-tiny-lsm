@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstddef>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <regex>
 #include <shared_mutex>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>

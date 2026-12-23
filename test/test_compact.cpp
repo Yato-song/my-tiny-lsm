@@ -2,6 +2,7 @@
 #include "consts.h"
 #include "logger/logger.h"
 #include "lsm/engine.h"
+#include "lsm/level_iterator.h"
 #include "lsm/transaction.h"
 #include "lsm/two_merge_iterator.h"
 #include "sst/concact_iterator.h"
@@ -530,6 +531,51 @@ TEST_F(CompactTest, TwoMergeAllVersionsAcrossSsts) {
     ++it;
   }
   EXPECT_TRUE(it.is_end());
+}
+
+TEST_F(CompactTest, LevelIteratorEmptyAndDeleted) {
+  auto eng = std::make_shared<LSMEngine>(test_dir);
+  EXPECT_TRUE(Level_Iterator(eng, 0).is_end());
+  eng->put("a", "old", 1);
+  eng->flush();
+  eng->remove("a", 2);
+  Level_Iterator it(eng, 0);
+  EXPECT_TRUE(it == Level_Iterator{});
+  EXPECT_THROW(*it, std::runtime_error);
+  EXPECT_THROW(it.operator->(), std::runtime_error);
+}
+
+TEST_F(CompactTest, LevelIteratorMergeAndSnapshot) {
+  auto eng = std::make_shared<LSMEngine>(test_dir);
+  const auto ratio = TomlConfig::getInstance().getLsmSstLevelRatio();
+  for (size_t i = 0; i < ratio; ++i) {
+    eng->put("a", "old", 1 + i);
+    eng->put("d", "disk", 1 + i);
+    eng->flush();
+  }
+  eng->remove("a", ratio + 1);
+  eng->put("b", "old", ratio + 1);
+  eng->put("c", "old", ratio + 1);
+  eng->flush();
+  ASSERT_TRUE(eng->level_sst_ids.contains(1));
+  eng->put("b", "new", ratio + 2);
+  eng->flush();
+  eng->remove("c", ratio + 3);
+  eng->put("e", "mem", ratio + 3);
+
+  using Rows = std::vector<BaseIterator::value_type>;
+  auto scan = [&](uint64_t snapshot) {
+    Rows rows;
+    for (Level_Iterator it(eng, snapshot); it.is_valid(); ++it) {
+      EXPECT_EQ(it->first, (*it).first);
+      rows.push_back(*it);
+    }
+    return rows;
+  };
+  EXPECT_EQ(scan(0), (Rows{{"b", "new"}, {"d", "disk"}, {"e", "mem"}}));
+  EXPECT_EQ(scan(ratio + 1),
+            (Rows{{"b", "old"}, {"c", "old"}, {"d", "disk"}}));
+  EXPECT_EQ(scan(ratio), (Rows{{"a", "old"}, {"d", "disk"}}));
 }
 
 int main(int argc, char **argv) {
