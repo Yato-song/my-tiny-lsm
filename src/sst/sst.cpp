@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -90,15 +91,18 @@ std::shared_ptr<SST> SST::open(size_t sst_id, FileObj file,
 void SST::del_sst() { file.del_file(); }
 
 std::shared_ptr<Block> SST::read_block(int64_t block_idx) {
-  // TODO: Lab 3.6 根据 block 的 id 读取一个 Block
-  // ? 先从 block_cache 查找; 未命中则计算该 block 的偏移和大小
-  // ? 读取数据后调用 Block::decode(data, true) 解码
-  // ? 解码后存入 block_cache 并返回
-  // ? block 大小: 相邻 meta_entries 的 offset 差值; 最后一个 block 到 meta_block_offset
-
   // find_block_idx 未命中时返回 -1，先检查索引再访问偏移表。
   if (block_idx < 0 || static_cast<size_t>(block_idx) >= meta_entries.size()) {
     return nullptr;
+  }
+
+  // 旧缓存接口使用 int，超出范围时直接读盘，避免截断后误命中其他 SST。
+  const bool cacheable = block_cache && sst_id <= std::numeric_limits<int>::max() &&
+                         block_idx <= std::numeric_limits<int>::max();
+  if (cacheable) {
+    if (auto hit = block_cache->get(sst_id, block_idx)) {
+      return hit;
+    }
   }
 
   const size_t idx = static_cast<size_t>(block_idx);
@@ -109,7 +113,11 @@ std::shared_ptr<Block> SST::read_block(int64_t block_idx) {
 
   // [start, end) 包含块末尾的 CRC32，由 decode 校验后还原 Block。
   const auto bytes = file.read_to_slice(start, end - start);
-  return Block::decode(bytes, true);
+  auto decoded = Block::decode(bytes, true);
+  if (cacheable && decoded) {
+    block_cache->put(sst_id, block_idx, decoded);
+  }
+  return decoded;
 }
 
 int64_t SST::find_block_idx(const std::string &key) {

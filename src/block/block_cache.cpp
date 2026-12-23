@@ -1,92 +1,94 @@
 #include "block/block_cache.h"
-#include "block/block.h"
-#include <chrono>
-#include <list>
-#include <memory>
-#include <mutex>
-#include <unordered_map>
+#include <algorithm>
 
 namespace tiny_lsm {
-BlockCache::BlockCache(size_t capacity, size_t k)
-    : capacity_(capacity), k_(k) {}
+BlockCache::BlockCache(size_t capacity, size_t /*k*/) : capacity_(capacity) {}
 
 BlockCache::~BlockCache() = default;
 
+void BlockCache::move_to_front(Entry &entry, Queue &dest) {
+  // splice 不会使 position 失效，跨链表移动也不需要重建索引。
+  dest.splice(dest.begin(), *entry.queue, entry.position);
+  entry.queue = &dest;
+}
+
 std::shared_ptr<Block> BlockCache::get(int sst_id, int block_id) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  ++total_requests_; // 增加总请求数
-  auto key = std::make_pair(sst_id, block_id);
-  auto it = cache_map_.find(key);
-  if (it == cache_map_.end()) {
-    return nullptr; // 缓存未命中
+  std::lock_guard lock(mutex_);
+  ++total_requests_;
+  auto it = entries_.find({sst_id, block_id});
+  if (it == entries_.end() || !it->second.block) {
+    // 幽灵命中仍需读盘，等 put 回填成功后才调整目标容量。
+    return nullptr;
   }
+  ++hit_requests_;
+  move_to_front(it->second, mfu_);
+  return it->second.block;
+}
 
-  ++hit_requests_; // 增加命中请求数
-  // 更新访问次数
-  update_access_count(it->second);
+void BlockCache::evict() {
+  // 沿用 BusTub 的边界规则：MRU 达到目标时优先淘汰 MRU 尾部。
+  // 外部读者持有独立的 shared_ptr，移除缓存引用无需等待它们释放。
+  const bool from_mru = !mru_.empty() &&
+                        (mfu_.empty() || mru_.size() >= mru_target_);
+  auto &victims = from_mru ? mru_ : mfu_;
+  auto &entry = entries_.at(victims.back());
+  entry.block.reset();
+  move_to_front(entry, from_mru ? mru_ghost_ : mfu_ghost_);
+}
 
-  return it->second->cache_block;
+void BlockCache::forget_oldest(Queue &ghost) {
+  entries_.erase(ghost.back());
+  ghost.pop_back();
 }
 
 void BlockCache::put(int sst_id, int block_id, std::shared_ptr<Block> block) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  auto key = std::make_pair(sst_id, block_id);
-  auto it = cache_map_.find(key);
-
-  if (it != cache_map_.end()) {
-    // 更新已有缓存项
-    // ! 照理说 Block 类的数据是不可变的，这里的更新分支应该不会存在,
-    // 只是debug用
-    it->second->cache_block = block;
-    update_access_count(it->second);
-  } else {
-    // 插入新缓存项
-    if (cache_map_.size() >= capacity_) {
-      // 移除最久未使用的缓存项
-      if (!cache_list_less_k.empty()) {
-        // 优先从 cache_list_less_k 中移除
-        cache_map_.erase(std::make_pair(cache_list_less_k.back().sst_id,
-                                        cache_list_less_k.back().block_id));
-        cache_list_less_k.pop_back();
-      } else {
-        cache_map_.erase(std::make_pair(cache_list_greater_k.back().sst_id,
-                                        cache_list_greater_k.back().block_id));
-        cache_list_greater_k.pop_back();
-      }
-    }
-
-    CacheItem item = {sst_id, block_id, block, 1};
-    cache_list_less_k.push_front(item);
-    cache_map_[key] = cache_list_less_k.begin();
+  if (!capacity_ || !block) {
+    return;
   }
+  std::lock_guard lock(mutex_);
+  const Key key{sst_id, block_id};
+  auto it = entries_.find(key);
+  if (it != entries_.end() && it->second.block) {
+    it->second.block = std::move(block);
+    move_to_front(it->second, mfu_);
+    return;
+  }
+
+  if (it != entries_.end()) {
+    // B1 命中说明近期数据被过早淘汰，增大 T1 目标。B2 命中则反向调整。
+    const auto b1 = mru_ghost_.size();
+    const auto b2 = mfu_ghost_.size();
+    if (it->second.queue == &mru_ghost_) {
+      const auto step = std::max<size_t>(1, b2 / b1);
+      mru_target_ += std::min(step, capacity_ - mru_target_);
+    } else {
+      const auto step = std::max<size_t>(1, b1 / b2);
+      mru_target_ -= std::min(step, mru_target_);
+    }
+    // 出现幽灵记录后驻留区始终满，回填到 T2 前先腾出一个位置。
+    evict();
+    it->second.block = std::move(block);
+    move_to_front(it->second, mfu_);
+    return;
+  }
+
+  if (mru_.size() + mfu_.size() == capacity_) {
+    evict();
+  }
+  // 新键进入 T1 之前，保证 T1+B1 不超过容量，B1+B2 也不超过容量。
+  if (mru_.size() + mru_ghost_.size() == capacity_) {
+    forget_oldest(mru_ghost_);
+  } else if (mru_ghost_.size() + mfu_ghost_.size() > capacity_) {
+    forget_oldest(mfu_ghost_);
+  }
+  mru_.push_front(key);
+  entries_.emplace(key, Entry{&mru_, mru_.begin(), std::move(block)});
 }
 
 double BlockCache::hit_rate() const {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   return total_requests_ == 0
              ? 0.0
              : static_cast<double>(hit_requests_) / total_requests_;
-}
-
-void BlockCache::update_access_count(std::list<CacheItem>::iterator it) {
-  ++it->access_count;
-  if (it->access_count < k_) {
-    // 更新后仍然位于cache_list_less_k
-    // 重新置于cache_list_less_k头部
-    cache_list_less_k.splice(cache_list_less_k.begin(), cache_list_less_k, it);
-  } else if (it->access_count == k_) {
-    // 更新后满足k次访问, 升级链表
-    // 从 cache_list_less_k 移动到 cache_list_greater_k 头部
-    auto item = *it;
-    cache_list_less_k.erase(it);
-    cache_list_greater_k.push_front(item);
-    cache_map_[std::make_pair(item.sst_id, item.block_id)] =
-        cache_list_greater_k.begin();
-  } else if (it->access_count > k_) {
-    // 本来就位于 cache_list_greater_k
-    // 移动到 cache_list_greater_k 头部
-    cache_list_greater_k.splice(cache_list_greater_k.begin(),
-                                cache_list_greater_k, it);
-  }
 }
 } // namespace tiny_lsm

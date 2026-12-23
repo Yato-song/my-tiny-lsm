@@ -70,6 +70,19 @@ TEST_F(SSTTest, BasicWriteAndRead) {
   EXPECT_EQ(*value, "value2");
 }
 
+TEST_F(SSTTest, ReadBlockReusesDecodedBlock) {
+  auto cache = std::make_shared<BlockCache>(2, 8);
+  SSTBuilder builder(1024, true);
+  builder.add("k", "v", 1);
+  auto sst = builder.build(7, "test_data/cached.sst", cache);
+  EXPECT_FALSE(sst->read_block(-1));
+  EXPECT_FALSE(sst->read_block(1));
+  auto first = sst->read_block(0);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(sst->read_block(0), first);
+  EXPECT_DOUBLE_EQ(cache->hit_rate(), 0.5);
+}
+
 // 测试block分裂
 TEST_F(SSTTest, BlockSplitting) {
   // 使用小的block size强制分裂

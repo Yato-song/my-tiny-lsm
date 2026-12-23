@@ -16,7 +16,7 @@ LSM_SST_LEVEL_RATIO = 4
 [lsm.cache]
 # Block cache capacity
 LSM_BLOCK_CACHE_CAPACITY = 1024
-# LRU-K K value for cache
+# Legacy LRU-K setting, retained for compatibility. ARC ignores this value.
 LSM_BLOCK_CACHE_K = 8
 
 # Redis related headers and separators
